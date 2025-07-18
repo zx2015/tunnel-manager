@@ -6,6 +6,7 @@ import signal
 import sys
 import time
 import logging
+import os
 from logging.handlers import TimedRotatingFileHandler
 from typing import Dict, List, Optional
 from pathlib import Path
@@ -43,8 +44,13 @@ def setup_logging(config: dict) -> None:
     root_logger.addHandler(file_handler)
 
 class TunnelManager:
-    def __init__(self, config_path: str = 'config.yaml'):
-        self.config_path = config_path
+    def __init__(self, config_path: Optional[str] = None):
+        if config_path is None:
+            # 默认在脚本所在目录下查找 config.yaml
+            script_dir = Path(__file__).parent
+            self.config_path = script_dir / 'config.yaml'
+        else:
+            self.config_path = Path(config_path)
         self.managed_tunnels: Dict[str, dict] = {}
         self.running = True
         self.config = self.load_config()
@@ -238,7 +244,12 @@ class TunnelManager:
             time.sleep(1)
 
 def main():
-    manager = TunnelManager()
+    # 允许通过命令行参数指定配置文件路径，主要用于测试或特殊场景
+    if len(sys.argv) > 1:
+        config_file = sys.argv[1]
+        manager = TunnelManager(config_file)
+    else:
+        manager = TunnelManager()
     manager.run()
 
 if __name__ == '__main__':
