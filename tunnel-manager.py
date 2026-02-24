@@ -7,6 +7,7 @@ import sys
 import time
 import logging
 import os
+import socket
 from logging.handlers import TimedRotatingFileHandler
 from typing import Dict, List, Optional
 from pathlib import Path
@@ -16,6 +17,11 @@ def setup_logging(config: dict) -> None:
     log_config = config.get('logging', {})
     log_file_path = log_config.get('log_file_path', 'tunnel_manager.log')
     backup_count = log_config.get('backup_count', 3)
+
+    # 确保日志路径是基于脚本目录的绝对路径，防止写到根目录
+    if not os.path.isabs(log_file_path):
+        script_dir = Path(__file__).resolve().parent
+        log_file_path = str(script_dir / log_file_path)
 
     # 获取根 logger
     root_logger = logging.getLogger()
@@ -47,19 +53,37 @@ class TunnelManager:
     def __init__(self, config_path: Optional[str] = None):
         if config_path is None:
             # 默认在脚本所在目录下查找 config.yaml
-            script_dir = Path(__file__).parent
+            script_dir = Path(__file__).resolve().parent
             self.config_path = script_dir / 'config.yaml'
         else:
-            self.config_path = Path(config_path)
+            self.config_path = Path(config_path).resolve()
+        
         self.managed_tunnels: Dict[str, dict] = {}
         self.running = True
         self.config = self.load_config()
         setup_logging(self.config)
+        
+        # 将隧道配置按主机分组（方案 A：合并 SSH 隧道）
+        self.grouped_configs = self._group_tunnels_by_host()
         self._setup_signal_handlers()
+        logging.info(f'成功加载配置文件: {self.config_path}')
     
+    def _group_tunnels_by_host(self) -> Dict[str, List[dict]]:
+        """根据 host 键对 tunnels_config 进行分组"""
+        groups = {}
+        for config in self.config.get('tunnels_config', []):
+            host = config['host']
+            if host not in groups:
+                groups[host] = []
+            groups[host].append(config)
+        return groups
+
     def load_config(self) -> dict:
         """加载并验证配置文件"""
         try:
+            if not self.config_path.exists():
+                raise FileNotFoundError(f"配置文件不存在: {self.config_path}")
+                
             with open(self.config_path, 'r') as f:
                 config = yaml.safe_load(f)
             
@@ -73,47 +97,76 @@ class TunnelManager:
             self.hosts_config = config['hosts_config']
             self.tunnels_config = config['tunnels_config']
             
-            logging.info(f'成功加载配置文件: {self.config_path}')
             return config
         except Exception as e:
-            logging.error(f'加载配置文件失败: {str(e)}')
+            print(f'加载配置文件失败: {str(e)}')
             sys.exit(1)
     
-    def build_ssh_command(self, tunnel_config: dict, hostname_index: int = 0) -> List[str]:
-        """根据隧道配置构建 SSH 命令"""
-        host_config = self.hosts_config[tunnel_config['host']]
+    def check_port_health(self, bind_str: str) -> bool:
+        """真实连通性检测：尝试连接本地绑定的端口"""
+        try:
+            # 解析 bind_str 如 "0.0.0.0:33130" 或 "127.0.0.1:1180" 或 "1080"
+            bind_str = str(bind_str)
+            if ':' in bind_str:
+                parts = bind_str.split(':')
+                port = int(parts[-1])
+                # 探测时始终使用 localhost，因为 0.0.0.0 可能在某些环境下不可直接连接
+                host = '127.0.0.1'
+            else:
+                host = '127.0.0.1'
+                port = int(bind_str)
+            
+            # 使用 socket 尝试建立 TCP 连接
+            with socket.create_connection((host, port), timeout=2):
+                return True
+        except Exception:
+            return False
+
+    def build_ssh_command(self, host_key: str, configs: List[dict], hostname_index: int = 0) -> List[str]:
+        """为特定主机的所有隧道构建合并后的 SSH 命令"""
+        host_config = self.hosts_config[host_key]
         
         # 合并 SSH 选项，主机配置优先级高于全局配置
         ssh_params = self.ssh_options.copy()
         ssh_params.update({k: v for k, v in host_config.items()
                           if k not in ['hostname', 'user', 'port']})
         
-        # 构建基本 SSH 命令
+        # 强制禁用 ControlMaster 以确保由脚本统一管理进程生命周期
+        ssh_params['ControlMaster'] = 'no'
+        
+        # 提取特殊参数
+        identity_file = ssh_params.pop('IdentityFile', None)
         ssh_command = ssh_params.pop('ssh_command_path', 'ssh')
+        
         cmd = [ssh_command]
         
         # 添加 SSH 参数
         for key, value in ssh_params.items():
             if isinstance(value, bool):
-                cmd.extend([f'-o', f'{key}=yes' if value else f'{key}=no'])
+                cmd.extend(['-o', f'{key}=yes' if value else f'{key}=no'])
             else:
-                cmd.extend([f'-o', f'{key}={value}'])
+                cmd.extend(['-o', f'{key}={value}'])
         
         # 添加端口
         if 'port' in host_config:
             cmd.extend(['-p', str(host_config['port'])])
-        
+            
         # 添加身份文件
-        if 'IdentityFile' in host_config:
-            cmd.extend(['-i', str(Path(host_config['IdentityFile']).expanduser())])
+        if identity_file:
+            cmd.extend(['-i', str(Path(identity_file).expanduser())])
         
-        # 根据隧道类型添加转发参数
-        if tunnel_config['type'] == 'local':
-            cmd.extend(['-L', f"{tunnel_config['local_bind']}:{tunnel_config['remote_bind']}"])
-        elif tunnel_config['type'] == 'remote':
-            cmd.extend(['-R', f"{tunnel_config['remote_bind']}:{tunnel_config['local_bind']}"])
-        elif tunnel_config['type'] == 'dynamic':
-            cmd.extend(['-D', tunnel_config['local_bind']])
+        # 添加该主机下的所有转发参数 (方案 A 合并逻辑)
+        for tunnel_config in configs:
+            t_type = tunnel_config['type']
+            l_bind = tunnel_config['local_bind']
+            if t_type == 'local':
+                r_bind = tunnel_config['remote_bind']
+                cmd.extend(['-L', f"{l_bind}:{r_bind}"])
+            elif t_type == 'remote':
+                r_bind = tunnel_config['remote_bind']
+                cmd.extend(['-R', f"{r_bind}:{l_bind}"])
+            elif t_type == 'dynamic':
+                cmd.extend(['-D', l_bind])
         
         # 添加目标主机
         hostnames = host_config['hostname']
@@ -125,11 +178,11 @@ class TunnelManager:
         
         return cmd
     
-    def start_tunnel(self, tunnel_config: dict, hostname_index: int = 0) -> Optional[subprocess.Popen]:
-        """启动单个 SSH 隧道"""
+    def start_tunnel(self, host_key: str, configs: List[dict], hostname_index: int = 0) -> Optional[subprocess.Popen]:
+        """启动合并后的 SSH 进程"""
         try:
-            cmd = self.build_ssh_command(tunnel_config, hostname_index)
-            logging.info(f'启动隧道: {" ".join(cmd)}')
+            cmd = self.build_ssh_command(host_key, configs, hostname_index)
+            logging.info(f'启动主机 [{host_key}] 的合并隧道: {" ".join(cmd)}')
             
             process = subprocess.Popen(
                 cmd,
@@ -138,113 +191,116 @@ class TunnelManager:
             )
             
             # 等待一小段时间检查进程是否成功启动
-            time.sleep(1)
+            time.sleep(1.5)
             if process.poll() is None:
                 return process
             else:
                 stderr = process.stderr.read().decode('utf-8')
-                logging.error(f'隧道启动失败: {stderr}')
+                logging.error(f'主机 [{host_key}] 隧道启动失败: {stderr}')
                 return None
         except Exception as e:
-            logging.error(f'启动隧道时发生错误: {str(e)}')
+            logging.error(f'启动主机 [{host_key}] 隧道时发生异常: {str(e)}')
             return None
     
     def calculate_backoff_delay(self, retry_count: int) -> int:
         """计算重试延迟时间（秒）"""
-        if retry_count == 0:
-            return 0
-        elif retry_count == 1:
-            return 5
-        elif retry_count == 2:
-            return 15
-        elif retry_count == 3:
-            return 30
-        else:
-            # 使用指数退避策略，但最大不超过180秒
-            return min(30 * (2 ** (retry_count - 3)), 180)
+        if retry_count == 0: return 0
+        elif retry_count == 1: return 5
+        elif retry_count == 2: return 15
+        elif retry_count == 3: return 30
+        else: return min(30 * (2 ** (retry_count - 3)), 180)
     
     def _setup_signal_handlers(self) -> None:
         """设置信号处理器"""
         def signal_handler(signum, frame):
             logging.info(f'收到信号 {signum}，开始优雅退出...')
             self.shutdown()
-        
         signal.signal(signal.SIGINT, signal_handler)
         signal.signal(signal.SIGTERM, signal_handler)
     
     def shutdown(self) -> None:
-        """优雅退出，终止所有隧道"""
+        """终止所有 SSH 进程"""
         self.running = False
-        for tunnel_id, tunnel_info in self.managed_tunnels.items():
-            if 'process' in tunnel_info and tunnel_info['process'] is not None:
-                process = tunnel_info['process']
-                logging.info(f'正在终止隧道 {tunnel_id}')
+        for host_key, info in self.managed_tunnels.items():
+            process = info.get('process')
+            if process:
+                logging.info(f'正在清理主机 [{host_key}] 的隧道进程')
                 process.terminate()
                 try:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
-                    logging.warning(f'隧道 {tunnel_id} 未能在5秒内终止，强制结束')
                     process.kill()
-        
-        logging.info('所有隧道已终止，退出程序')
+        logging.info('所有隧道已清理，程序正常退出')
         sys.exit(0)
     
     def run(self) -> None:
-        """主运行循环"""
-        # 初始化所有隧道
-        for index, tunnel_config in enumerate(self.tunnels_config):
-            tunnel_id = f"tunnel_{index}"
-            process = self.start_tunnel(tunnel_config)
-            
-            self.managed_tunnels[tunnel_id] = {
+        """主运行循环，负责监控进程状态和真实连通性"""
+        # 初次启动所有主机的合并隧道
+        for host_key, configs in self.grouped_configs.items():
+            process = self.start_tunnel(host_key, configs)
+            self.managed_tunnels[host_key] = {
                 'process': process,
-                'config': tunnel_config,
+                'configs': configs,
                 'status': 'running' if process else 'failed',
                 'retry_count': 0,
-                'current_hostname_index': 0
+                'current_hostname_index': 0,
+                'last_health_check': time.time()
             }
         
-        # 监控和重连循环
         while self.running:
-            for tunnel_id, tunnel_info in self.managed_tunnels.items():
-                if not self.running:
-                    break
+            for host_key, info in self.managed_tunnels.items():
+                if not self.running: break
                 
-                process = tunnel_info['process']
-                if process is None or process.poll() is not None:
-                    # 隧道已断开
-                    logging.warning(f'隧道 {tunnel_id} 已断开，准备重连')
-                    tunnel_info['status'] = 'reconnecting'
+                process = info['process']
+                # 1. 检查进程是否还在
+                is_alive = process is not None and process.poll() is None
+                
+                # 2. 如果进程在，则每 30 秒进行一次 TCP 健康检测 (连通性检测)
+                health_ok = True
+                if is_alive:
+                    now = time.time()
+                    if now - info['last_health_check'] > 30:
+                        for cfg in info['configs']:
+                            if not self.check_port_health(cfg['local_bind']):
+                                logging.warning(f'主机 [{host_key}] 的端口 {cfg["local_bind"]} 连通性检测失败')
+                                health_ok = False
+                                break
+                        info['last_health_check'] = now
+
+                # 3. 进程断开或健康检测失败，触发重连
+                if not is_alive or not health_ok:
+                    if not is_alive:
+                        logging.warning(f'主机 [{host_key}] 的 SSH 进程已异常退出')
+                    else:
+                        logging.warning(f'主机 [{host_key}] 隧道僵死，正在强制重启')
+                        process.terminate()
+                        try: process.wait(timeout=3)
+                        except: process.kill()
                     
-                    # 计算重试延迟
-                    delay = self.calculate_backoff_delay(tunnel_info['retry_count'])
+                    info['status'] = 'reconnecting'
+                    delay = self.calculate_backoff_delay(info['retry_count'])
                     if delay > 0:
-                        logging.info(f'等待 {delay} 秒后重试...')
+                        logging.info(f'等待 {delay} 秒后为主机 [{host_key}] 尝试重连...')
                         time.sleep(delay)
                     
-                    # 尝试使用下一个主机名
-                    tunnel_info['current_hostname_index'] += 1
-                    
-                    # 重新启动隧道
-                    new_process = self.start_tunnel(
-                        tunnel_info['config'],
-                        tunnel_info['current_hostname_index']
-                    )
+                    # 轮换主机 IP (故障转移)
+                    info['current_hostname_index'] += 1
+                    new_process = self.start_tunnel(host_key, info['configs'], info['current_hostname_index'])
                     
                     if new_process is not None:
-                        tunnel_info['process'] = new_process
-                        tunnel_info['status'] = 'running'
-                        tunnel_info['retry_count'] = 0
-                        logging.info(f'隧道 {tunnel_id} 重连成功')
+                        info['process'] = new_process
+                        info['status'] = 'running'
+                        info['retry_count'] = 0
+                        info['last_health_check'] = time.time()
+                        logging.info(f'主机 [{host_key}] 隧道重连成功')
                     else:
-                        tunnel_info['retry_count'] += 1
-                        logging.error(f'隧道 {tunnel_id} 重连失败，这是第 {tunnel_info["retry_count"]} 次重试')
+                        info['process'] = None
+                        info['retry_count'] += 1
+                        logging.error(f'主机 [{host_key}] 第 {info["retry_count"]} 次重连尝试失败')
             
-            # 短暂休眠以避免 CPU 占用过高
             time.sleep(1)
 
 def main():
-    # 允许通过命令行参数指定配置文件路径，主要用于测试或特殊场景
     if len(sys.argv) > 1:
         config_file = sys.argv[1]
         manager = TunnelManager(config_file)
