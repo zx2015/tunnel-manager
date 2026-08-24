@@ -87,7 +87,13 @@ There is no linter configured in this repo.
 - `run()` — per-tick logic lives in `_monitor_tick()` (one pass over all managed
   hosts); `run()` does init (start all hosts, immediate health probe on each) +
   `while self.running: _monitor_tick(); time.sleep(1)`, all wrapped in one
-  `try/except`. On death or failed health check `_monitor_tick` kills the process and
+  `try/except`. `_monitor_tick` records `last_health_check` using a timestamp read
+  **after** the probe completes, not the `now` read before it started — the probe
+  itself can take up to ~1s (the `check_port_health` timeout), so using the
+  pre-probe timestamp would measure "probe-start to probe-start" instead of
+  "probe-end to next probe-start", causing back-to-back probes once
+  `health_check_interval` is configured close to the probe timeout. On death or
+  failed health check `_monitor_tick` kills the process and
   schedules a retry via a per-host `next_retry_at` timestamp
   (`calculate_backoff_delay`, driven by `self.backoff_schedule`) instead of
   `time.sleep`ing the whole loop — **retries are non-blocking**, so one host's
@@ -110,16 +116,34 @@ There is no linter configured in this repo.
   `_terminate_all_tunnels()` + `_release_lock()` (so no orphaned SSH processes or a
   stale lock survive a crash), then re-raises.
 - Signal handling: `_setup_signal_handlers` only flips `self.running = False`; all
-  cleanup (`_terminate_all_tunnels()`, releasing the lock, `sys.exit(0)`) happens
-  once in `shutdown()`, called from `run()` after the main loop exits — not from
-  inside the signal handler itself, to avoid reentrancy if a second signal arrives
-  mid-cleanup.
+  cleanup happens once in `shutdown()`, called from `run()` after the main loop
+  exits — not from inside the signal handler itself, to avoid reentrancy if a second
+  signal arrives mid-cleanup. `shutdown()`'s exit code is **not** unconditionally 0:
+  it exits `1` if any managed host's `status` isn't `'running'` at shutdown time
+  (e.g. stuck endlessly reconnecting), so a supervisor that only alerts on non-zero
+  exit codes can still notice a service that was silently broken the whole time it
+  was up, even though the process itself received a clean shutdown signal.
 - Singleton lock: `_acquire_lock`/`_release_lock` use an advisory `fcntl.flock` on
   `/var/run/tunnel-manager.lock` (overridable via `lock_path` for tests) holding the
   PID. Second instance exits with code `2`; failure to create the lock file exits `3`.
 - `--check-config` builds a `TunnelManager` via `__new__` (skips `__init__`) and calls
   `_check_config`, so config validation never triggers logging setup, lock
-  acquisition, or SSH — it must stay usable by non-root/unprivileged users.
+  acquisition, or SSH — it must stay usable by non-root/unprivileged users. `main()`
+  wraps **both** the `--check-config` dispatch and the normal `TunnelManager(...).run()`
+  path in one `try/except` — `SystemExit` passes straight through (that's how the
+  intentional exit codes 1/2/3 already communicate results), but any other
+  exception is caught once, logged via `logging.exception` (full traceback; no
+  redundant `print()` — `setup_logging`'s `StreamHandler` already covers stderr, and
+  Python's logging "handler of last resort" covers the pre-`setup_logging` window),
+  and turned into exit code `1` instead of a raw traceback.
+- **Logging-consistency convention**: every `except Exception` block that might
+  swallow a genuine programming bug (not just an expected runtime failure) uses
+  `logging.exception(...)` (full traceback), never `logging.error(f'...{e!r}')` or
+  `str(e)` alone. This spans `check_port_health`, `_probe_after_connect`,
+  `start_tunnel`, `_terminate_all_tunnels`, and `_terminate_process_safely`. If you
+  add a new catch-all `except Exception` somewhere in this file, follow the same
+  pattern — a one-line `repr(e)` can't distinguish "the target service really is
+  down" from "this code has a bug", but a stack trace can.
 
 ## Config validation (`_validate_config`)
 
@@ -134,19 +158,29 @@ nuances to preserve when touching this logic:
   repeat across hosts), while `remote_bind` is the port the tunnel listens on on the
   remote host and must be unique **per host** (not globally).
 - Any host-level key other than `hostname`/`user`/`port` (e.g. `ProxyCommand`,
-  `IdentityFile`) is merged straight into `-o key=value` ssh args by
-  `build_ssh_command`, so it must be a scalar (`str`/`int`/`float`/`bool`) —
-  validated here to catch config typos (e.g. accidentally a list/dict) before they
-  produce a broken ssh command line.
+  `IdentityFile`), and any `ssh_options` key other than `ssh_command_path`, is merged
+  straight into `-o key=value` ssh args by `build_ssh_command`, so it must be a
+  non-empty scalar — `str`/`int`/`bool` only, **not `float`** (OpenSSH's
+  integer-typed options expect integer literals; `-o Key=0.0` can be silently
+  rejected by ssh with nothing but a generic "exit code 255" to go on, since stderr
+  is `DEVNULL`'d). `reconnect.backoff_schedule` elements are likewise restricted to
+  `int` (not `float`/`bool`) so `calculate_backoff_delay`'s `-> int` return
+  annotation stays accurate; `health_check_interval`/`retry_reset_after_seconds` are
+  the exception — they're pure Python-side numeric comparisons, never rendered into
+  a shell command, so `float` is fine there.
 - The optional `reconnect:` section (`health_check_interval`,
   `retry_reset_after_seconds`, `backoff_schedule`) is validated for type/range if
   present but is never required.
+- IPv6 is explicitly out of scope for this project (per explicit product decision) —
+  `check_port_health` does not handle bracketed IPv6 literals like `[::1]:8080`.
 
 ## Exit codes
 
-`0` success/valid config, `1` config load/validation error, `2` another instance
-already running, `3` lock file could not be created (e.g. no write access to
-`/var/run`).
+`0` success/valid config, or normal shutdown with all hosts healthy. `1` config
+load/validation error, an unexpected exception caught by `main()`'s top-level
+`try/except`, **or** a clean shutdown (SIGINT/SIGTERM) while at least one host was
+stuck in a non-`'running'` state. `2` another instance already running. `3` lock
+file could not be created (e.g. no write access to `/var/run`).
 
 ## Testing conventions
 

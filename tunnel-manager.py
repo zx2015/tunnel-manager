@@ -443,10 +443,13 @@ class TunnelManager:
             # 上层调用方（_probe_tunnel_health）已经会记录"连通性检测失败"，
             # 这里不用重复记录。
             return False
-        except Exception as e:
-            # 真正意外的异常（例如文件描述符耗尽等资源类错误），单独记录，
-            # 避免和上面"服务未就绪"这种预期内的情况混在一起，难以区分根因。
-            logging.error(f'探测 {probe_host}:{port} 时出现未预期异常: {e!r}')
+        except Exception:
+            # 真正意外的异常（例如文件描述符耗尽等资源类错误），单独记录完整
+            # 堆栈，避免和上面"服务未就绪"这种预期内的情况混在一起，难以区分
+            # 根因；与 _probe_after_connect 保持一致的风格（那里也是
+            # logging.exception 而不是只记 repr(e)），否则这两处日志一个有
+            # 堆栈一个没有，看起来像是不同严重程度，实际只是风格不一致。
+            logging.exception(f'探测 {probe_host}:{port} 时出现未预期异常')
             return False
 
     def _probe_tunnel_health(self, host_key: str, configs: List[dict]) -> bool:
@@ -579,8 +582,13 @@ class TunnelManager:
                 rc = process.returncode
                 logging.error(f'主机 [{host_key}] 隧道启动失败，SSH 退出码: {rc}')
                 return None
-        except Exception as e:
-            logging.error(f'启动主机 [{host_key}] 隧道时发生异常: {str(e)}')
+        except Exception:
+            # 用 logging.exception 记录完整堆栈而不是只记 str(e)：这里的
+            # bare except 本意是兜底"ssh 没启动起来"这类运行期问题，但也可能
+            # 意外吞下编程错误（比如字段改名后 build_ssh_command 里 KeyError），
+            # 只有堆栈能看出是配置问题还是代码本身的 bug；与 check_port_health/
+            # _probe_after_connect 保持一致的记录风格。
+            logging.exception(f'启动主机 [{host_key}] 隧道时发生异常')
             return None
 
     def calculate_backoff_delay(self, retry_count: int) -> int:
@@ -625,16 +633,37 @@ class TunnelManager:
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
-            except Exception as e:
+            except Exception:
                 # 清理阶段本身出错不应掩盖原始异常/中断退出的堆栈信息，
-                # 记录后继续清理其它主机。
-                logging.error(f'清理主机 [{host_key}] 的隧道进程时出错: {e}')
+                # 记录完整堆栈（logging.exception）后继续清理其它主机——
+                # 只记 repr(e) 分不清是"内核级进程状态异常"还是清理代码本身
+                # 有 bug，和 _probe_after_connect 的记录风格保持一致。
+                logging.exception(f'清理主机 [{host_key}] 的隧道进程时出错')
 
     def shutdown(self) -> None:
-        """优雅关闭：终止所有 SSH 进程、释放运行锁，然后退出进程。"""
+        """优雅关闭：终止所有 SSH 进程、释放运行锁，然后退出进程。
+
+        退出码不再无条件是 0：如果关闭时仍有主机处于非 'running' 状态（例如
+        一直在退避重连、从未真正连上），说明这次运行期间服务实际上是"坏"的，
+        即使收到的是正常的关闭信号（SIGINT/SIGTERM）。若始终 exit(0)，
+        依赖退出码判断健康状况的 supervisor（如只在 exit != 0 时告警/重启的
+        systemd `Restart=on-failure` 配置）会对这种"看起来优雅关闭、实际上
+        全程故障"的情况完全无感知。这里统计非 running 的主机数，若大于 0
+        则改为 exit(1)，把"曾经故障"的事实带出进程边界。
+        """
         self.running = False
         self._terminate_all_tunnels()
+        unhealthy_hosts = [
+            host_key for host_key, info in self.managed_tunnels.items()
+            if info.get('status') != 'running'
+        ]
         self._release_lock()
+        if unhealthy_hosts:
+            logging.warning(
+                f'所有隧道已清理，但以下主机在关闭时仍处于非健康状态: '
+                f'{unhealthy_hosts}，以退出码 1 结束以便 supervisor 感知'
+            )
+            sys.exit(1)
         logging.info('所有隧道已清理，程序正常退出')
         sys.exit(0)
 
@@ -669,8 +698,11 @@ class TunnelManager:
                 process.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 process.kill()
-        except Exception as e:
-            logging.error(f'终止主机 [{host_key}] 的隧道进程时出错: {e!r}')
+        except Exception:
+            # 与 _terminate_all_tunnels/check_port_health/_probe_after_connect
+            # 保持一致：记录完整堆栈而不是只记 repr(e)，才能区分"进程本身
+            # 处于诡异状态（如 defunct/被抢先 reap）"和"这段清理代码自己有 bug"。
+            logging.exception(f'终止主机 [{host_key}] 的隧道进程时出错')
 
     def run(self) -> None:
         """主运行循环，负责监控进程状态和真实连通性。
@@ -753,7 +785,14 @@ class TunnelManager:
             if is_alive:
                 if now - info['last_health_check'] > self.health_check_interval:
                     health_ok = self._probe_after_connect(host_key, info['configs'])
-                    info['last_health_check'] = now
+                    # 用探测结束后重新读取的时间，而不是探测开始前的 now：
+                    # TCP 探测本身可能耗时到接近 1 秒（超时触发），如果拿探测
+                    # 前的 now 记为 last_health_check，实际测量的是"探测开始到
+                    # 探测开始"的间隔而不是"探测结束到下次探测开始"，当
+                    # health_check_interval 配得比较接近探测超时时（例如 1-2
+                    # 秒），会出现下一轮巡检几乎立即又满足触发条件，导致探测
+                    # 背靠背连续执行，形同 health_check_interval 配置被架空。
+                    info['last_health_check'] = time.time()
 
                 # 持续健康超过阈值后才清零退避计数，避免刚重连成功就重置，
                 # 导致不稳定的连接反复以 0 延迟重试、对远端造成压力。
@@ -841,31 +880,40 @@ def main():
     )
     args = parser.parse_args()
 
-    if args.check_config is not None:
-        config_path = args.check_config or args.config_path
-        manager = TunnelManager.__new__(TunnelManager)
-        if config_path:
-            manager.config_path = Path(config_path).resolve()
-        else:
-            script_dir = Path(__file__).resolve().parent
-            manager.config_path = script_dir / 'config.yaml'
-        sys.exit(manager._check_config(manager.config_path))
-
     try:
+        if args.check_config is not None:
+            config_path = args.check_config or args.config_path
+            manager = TunnelManager.__new__(TunnelManager)
+            if config_path:
+                manager.config_path = Path(config_path).resolve()
+            else:
+                script_dir = Path(__file__).resolve().parent
+                manager.config_path = script_dir / 'config.yaml'
+            sys.exit(manager._check_config(manager.config_path))
+
         manager = TunnelManager(args.config_path) if args.config_path else TunnelManager()
         manager.run()
     except SystemExit:
-        # _acquire_lock / load_config 等已经主动调用过 sys.exit() 并打印过
-        # 友好提示，直接放行，不要在这里重新包装成"未预期错误"。
+        # _acquire_lock / load_config / _check_config 等已经主动调用过
+        # sys.exit() 并打印过友好提示，直接放行，不要在这里重新包装成
+        # "未预期错误"。--check-config 路径现在也在同一个 try 块内，
+        # 是为了让它同样受益于下面这条兜底：万一 _check_config 内部
+        # （例如未来在 _apply_reconnect_tuning 里新增的校验逻辑）抛出了
+        # 非 SystemExit 的异常，也不会逃逸成裸 Python traceback。
         raise
-    except Exception as e:
+    except Exception:
         # 兜底：__init__ 中 load_config/_acquire_lock 之后的任何一步（例如
         # _group_tunnels_by_host、_setup_signal_handlers 在受限环境下抛出的
-        # ValueError）或 run() 本身的未预期异常，都不应该以一长串裸 Python
-        # traceback 甩给用户；这里打印一行友好说明到 stderr，完整堆栈仍写入
-        # 日志（此时 setup_logging 必然已经跑过，因为它在 __init__ 里排在
-        # 这些步骤之前）供事后排查。
-        print(f'tunnel-manager 启动或运行时发生未预期错误: {e}', file=sys.stderr)
+        # ValueError）、run() 本身、或 --check-config 路径里任何未被
+        # SystemExit 包装的未预期异常，都不应该以一长串裸 Python traceback
+        # 甩给用户。只用 logging.exception 记录：它默认自带一个写向 stderr
+        # 的 StreamHandler（见 setup_logging），所以控制台和日志文件都能看到
+        # 完整堆栈，不需要再额外 print 一行——如果两者都写，反而会让只看
+        # stderr 的运维看到两条重复但格式不同的记录，容易误以为是两个问题。
+        # 唯一的例外是 --check-config 路径：那条路径故意不跑
+        # setup_logging（见 _check_config 的 docstring），此时 Python
+        # logging 模块的 "handler of last resort" 兜底仍会把 ERROR 级别
+        # 输出到 stderr，只是没有自定义的时间戳格式，依然可见。
         logging.exception('tunnel-manager 启动或运行时捕获到未预期异常')
         sys.exit(1)
 

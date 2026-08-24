@@ -161,7 +161,8 @@ class MainCLIArgumentTests(unittest.TestCase):
 
     def test_unexpected_exception_from_init_becomes_friendly_exit_1(self):
         """__init__/run() 抛出的未预期异常不应该以裸 Python traceback 甩给用户，
-        而应该被 main() 顶层捕获，翻译成 stderr 一行说明 + exit code 1。"""
+        而应该被 main() 顶层捕获，通过 logging.exception 记录完整堆栈后
+        exit code 1（不再额外 print，见 test_no_redundant_print_on_error）。"""
         with patch.object(sys, "argv", ["tunnel-manager.py", "/tmp/some-config.yaml"]):
             with patch.object(TunnelManager, "__init__", side_effect=ValueError("boom")):
                 with self.assertRaises(SystemExit) as ctx:
@@ -175,6 +176,31 @@ class MainCLIArgumentTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as ctx:
                         tunnel_manager.main()
                     self.assertEqual(ctx.exception.code, 1)
+
+    def test_no_redundant_print_on_error(self):
+        """main() 的兜底 except 不应该再额外 print 一行——logging.exception
+        自带写向 stderr 的 StreamHandler（见 setup_logging），重复打印同一个
+        错误只会让运维在只看 stderr 的场景下看到两条格式不一致的记录。"""
+        with patch.object(sys, "argv", ["tunnel-manager.py", "/tmp/some-config.yaml"]):
+            with patch.object(TunnelManager, "__init__", side_effect=ValueError("boom")):
+                with patch("tunnel_manager.print") as mock_print, \
+                     patch("tunnel_manager.logging.exception") as mock_log_exception:
+                    with self.assertRaises(SystemExit) as ctx:
+                        tunnel_manager.main()
+                    self.assertEqual(ctx.exception.code, 1)
+                mock_print.assert_not_called()
+                mock_log_exception.assert_called_once()
+
+    def test_check_config_path_unexpected_exception_also_becomes_friendly_exit_1(self):
+        """--check-config 路径本身若抛出非 SystemExit 的未预期异常
+        （例如未来在 _check_config/_apply_reconnect_tuning 中新增的校验逻辑
+        出错），也应该被 main() 顶层的同一个 try/except 兜住，而不是逃逸成
+        裸 Python traceback——之前这条路径完全在 try 块之外。"""
+        with patch.object(sys, "argv", ["tunnel-manager.py", "--check-config", "/tmp/x.yaml"]):
+            with patch.object(TunnelManager, "_check_config", side_effect=RuntimeError("boom")):
+                with self.assertRaises(SystemExit) as ctx:
+                    tunnel_manager.main()
+                self.assertEqual(ctx.exception.code, 1)
 
     def test_intentional_sys_exit_from_init_passes_through_unchanged(self):
         """_acquire_lock 等主动调用的 sys.exit(2)/(3) 应该原样传播，

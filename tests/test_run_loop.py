@@ -233,6 +233,38 @@ class CrashSafetyTests(unittest.TestCase):
         mock_release.assert_called()
 
 
+class TerminationLoggingConsistencyTests(unittest.TestCase):
+    """修复点：清理子进程时若发生意外异常，应该用 logging.exception 记录
+    完整堆栈，而不是只记 repr(e)——和 check_port_health/_probe_after_connect/
+    start_tunnel 保持一致的风格，才能区分"进程本身处于诡异状态"和"清理代码
+    本身有 bug"。"""
+
+    def test_terminate_all_tunnels_logs_full_traceback_on_error(self):
+        manager = _bare_manager()
+        process = MagicMock()
+        process.terminate.side_effect = OSError("simulated kernel-level oddity")
+        manager.managed_tunnels = {"host-a": {"process": process}}
+
+        with patch("tunnel_manager.logging.exception") as mock_log_exception, \
+             patch("tunnel_manager.logging.error") as mock_log_error:
+            manager._terminate_all_tunnels()
+
+        mock_log_exception.assert_called_once()
+        mock_log_error.assert_not_called()
+
+    def test_terminate_process_safely_logs_full_traceback_on_error(self):
+        manager = _bare_manager()
+        process = MagicMock()
+        process.terminate.side_effect = ProcessLookupError("already reaped")
+
+        with patch("tunnel_manager.logging.exception") as mock_log_exception, \
+             patch("tunnel_manager.logging.error") as mock_log_error:
+            manager._terminate_process_safely("host-a", process)
+
+        mock_log_exception.assert_called_once()
+        mock_log_error.assert_not_called()
+
+
 class NextRetryAtFreshnessTests(unittest.TestCase):
     """修复点 3：故障刚被发现时计算 next_retry_at 应该用当下最新的时间，而不是
     本次 _monitor_tick 循环刚进入该 host 时读到的、可能已经因为健康探测
@@ -559,6 +591,107 @@ class ConfigurableReconnectTuningTests(unittest.TestCase):
         self.assertEqual(manager.health_check_interval, tunnel_manager.HEALTH_CHECK_INTERVAL)
         self.assertEqual(manager.retry_reset_after_seconds, tunnel_manager.RETRY_RESET_AFTER_SECONDS)
         self.assertEqual(manager.backoff_schedule, tunnel_manager.DEFAULT_BACKOFF_SCHEDULE)
+
+
+class ShutdownExitCodeTests(unittest.TestCase):
+    """修复点：shutdown() 的退出码应反映关闭时各主机的健康状态，而不是
+    无条件 exit(0)——否则全程故障但恰好在此刻收到正常关闭信号的场景，
+    对只看退出码的 supervisor 完全不可见。"""
+
+    def _manager_with_hosts(self, statuses):
+        manager = _bare_manager()
+        manager.managed_tunnels = {
+            f"host-{i}": {"process": None, "status": status}
+            for i, status in enumerate(statuses)
+        }
+        return manager
+
+    def test_all_running_exits_zero(self):
+        manager = self._manager_with_hosts(["running", "running"])
+        with patch.object(manager, "_terminate_all_tunnels"), \
+             patch.object(manager, "_release_lock"):
+            with self.assertRaises(SystemExit) as ctx:
+                manager.shutdown()
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_any_non_running_exits_one(self):
+        manager = self._manager_with_hosts(["running", "reconnecting"])
+        with patch.object(manager, "_terminate_all_tunnels"), \
+             patch.object(manager, "_release_lock"):
+            with self.assertRaises(SystemExit) as ctx:
+                manager.shutdown()
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_all_reconnecting_exits_one(self):
+        manager = self._manager_with_hosts(["reconnecting", "reconnecting"])
+        with patch.object(manager, "_terminate_all_tunnels"), \
+             patch.object(manager, "_release_lock"):
+            with self.assertRaises(SystemExit) as ctx:
+                manager.shutdown()
+        self.assertEqual(ctx.exception.code, 1)
+
+    def test_no_hosts_exits_zero(self):
+        """没有任何受管主机（例如信号在 run() 的初始化阶段之前就到达）时，
+        不应误判为"有不健康主机"。"""
+        manager = self._manager_with_hosts([])
+        with patch.object(manager, "_terminate_all_tunnels"), \
+             patch.object(manager, "_release_lock"):
+            with self.assertRaises(SystemExit) as ctx:
+                manager.shutdown()
+        self.assertEqual(ctx.exception.code, 0)
+
+    def test_release_lock_still_called_even_when_exiting_with_code_1(self):
+        manager = self._manager_with_hosts(["reconnecting"])
+        with patch.object(manager, "_terminate_all_tunnels") as mock_terminate, \
+             patch.object(manager, "_release_lock") as mock_release:
+            with self.assertRaises(SystemExit):
+                manager.shutdown()
+        mock_terminate.assert_called_once()
+        mock_release.assert_called_once()
+
+
+class HealthCheckTimingTests(unittest.TestCase):
+    """修复点：last_health_check 应该记录探测*结束后*的时间，而不是探测
+    *开始前*的时间——否则 health_check_interval 配得接近探测超时（1s）时，
+    会出现探测背靠背连续执行，形同该配置被架空。"""
+
+    def test_last_health_check_uses_post_probe_timestamp(self):
+        manager = _bare_manager()
+        manager.health_check_interval = 2
+        manager.grouped_configs = {}
+        process = MagicMock()
+        process.poll.return_value = None
+        manager.managed_tunnels["host-a"] = {
+            "process": process,
+            "configs": [{"host": "host-a", "type": "local",
+                         "local_bind": "127.0.0.1:19301", "remote_bind": "127.0.0.1:1"}],
+            "status": "running",
+            "retry_count": 0,
+            "current_hostname_index": 0,
+            "last_health_check": 0.0,
+            "connected_since": 0.0,
+            "next_retry_at": 0.0,
+        }
+
+        # 模拟探测本身耗时 1 秒：check_port_health 被调用时，"墙钟"往前跳 1 秒。
+        state = {"t": 2.001}  # now 一开始读到 2.001，超过 last_health_check(0)+interval(2)
+
+        def fake_time():
+            return state["t"]
+
+        def slow_check_port_health(bind_str):
+            state["t"] += 1.0  # 探测耗时 1 秒
+            return True
+
+        with patch("tunnel_manager.time.time", side_effect=fake_time), \
+             patch.object(manager, "check_port_health", side_effect=slow_check_port_health):
+            manager._monitor_tick()
+
+        # last_health_check 必须是探测结束后的时间（3.001），而不是探测开始前
+        # 读到的 now（2.001）——否则下一轮巡检会立刻又判定"间隔已到"，探测背靠背执行。
+        self.assertAlmostEqual(
+            manager.managed_tunnels["host-a"]["last_health_check"], 3.001, places=3
+        )
 
 
 if __name__ == "__main__":

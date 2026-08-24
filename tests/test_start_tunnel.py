@@ -143,6 +143,26 @@ class StartTunnelOutputHandlingTests(unittest.TestCase):
             manager.running = False
             manager._release_lock()
 
+    @patch("tunnel_manager.subprocess.Popen")
+    def test_unexpected_exception_logs_full_traceback(self, mock_popen):
+        """bare except 捕获到的未预期异常（而不是"ssh 没起来"这类运行期
+        问题）应该用 logging.exception 记录完整堆栈，而不是只记 str(e)——
+        否则以后字段改名之类的编程错误会被悄悄伪装成"启动失败"，没有堆栈
+        可供定位。"""
+        mock_popen.side_effect = KeyError("local_bind")
+
+        manager = _make_manager(self.tmp_config, self.lock_path)
+        try:
+            with patch("tunnel_manager.logging.exception") as mock_log_exception, \
+                 patch("tunnel_manager.logging.error") as mock_log_error:
+                result = manager.start_tunnel("test-host", manager.grouped_configs["test-host"])
+            self.assertIsNone(result)
+            mock_log_exception.assert_called_once()
+            mock_log_error.assert_not_called()
+        finally:
+            manager.running = False
+            manager._release_lock()
+
 
 if __name__ == "__main__":
     unittest.main()
