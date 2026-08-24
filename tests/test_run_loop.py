@@ -1,0 +1,442 @@
+"""测试 run() 主循环的三处修复：
+
+1. 退避等待不再阻塞主循环：某个主机在退避重连时，其它主机应继续被正常监控/重启，
+   且循环内不应再出现长时间阻塞的 time.sleep(delay) 调用。
+2. retry_count 只有在持续健康超过 RETRY_RESET_AFTER_SECONDS 后才清零，
+   防止刚重连成功就重置导致的重连风暴。
+3. `remote` 类型隧道的 local_bind 是本地目标服务地址而非隧道监听端口，
+   健康检查应跳过它，不应因本地目标服务问题而误杀健康的隧道。
+
+注意：run() 每次被调用都会在开头重新初始化 managed_tunnels，因此每个测试
+都只调用一次 run()，通过 mock 的 time.sleep 在循环内部提前把 running 置 False
+来结束循环，而不是重复调用 run()。
+"""
+
+import importlib.util
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC_FILE = ROOT / "tunnel-manager.py"
+_spec = importlib.util.spec_from_file_location("tunnel_manager", SRC_FILE)
+assert _spec and _spec.loader, "无法加载 tunnel-manager.py"
+tunnel_manager = importlib.util.module_from_spec(_spec)
+sys.modules["tunnel_manager"] = tunnel_manager
+_spec.loader.exec_module(tunnel_manager)
+
+TunnelManager = tunnel_manager.TunnelManager
+
+
+def _bare_manager() -> TunnelManager:
+    """构造一个跳过 __init__（不加锁、不读配置文件）的 TunnelManager 实例。"""
+    manager = TunnelManager.__new__(TunnelManager)
+    manager.running = True
+    manager.managed_tunnels = {}
+    manager._lock_file = None
+    return manager
+
+
+def _counting_time(start=1000.0, step=1.0):
+    """返回一个每次调用都固定自增 step 的假 time.time()，与 sleep 解耦，
+    避免因为 sleep 参数不同而让时间推进量变得难以预测。"""
+    state = {"t": start}
+
+    def _time():
+        state["t"] += step
+        return state["t"]
+
+    return _time
+
+
+class NonBlockingBackoffTests(unittest.TestCase):
+    """修复点 1：一个主机的退避等待不能阻塞其它主机的监控。"""
+
+    def test_bad_host_backoff_does_not_block_loop_and_never_sleeps_long(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "bad-host": [
+                {
+                    "host": "bad-host",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19001",
+                    "remote_bind": "127.0.0.1:1",
+                }
+            ],
+            "good-host": [
+                {
+                    "host": "good-host",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19002",
+                    "remote_bind": "127.0.0.1:2",
+                }
+            ],
+        }
+
+        sleep_calls = []
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 60:
+                manager.running = False
+
+        good_process = MagicMock()
+        good_process.poll.return_value = None  # 一直存活
+
+        start_tunnel_calls = []
+
+        def fake_start_tunnel(host_key, configs, hostname_index=0):
+            start_tunnel_calls.append(host_key)
+            if host_key == "bad-host":
+                return None  # 一直启动失败
+            return good_process
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=2.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", side_effect=fake_start_tunnel), \
+             patch.object(manager, "check_port_health", return_value=True), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        # 核心断言：循环里不应再出现旧代码那种长达 5/15/30/60/120/180 秒的
+        # 阻塞式 time.sleep(delay)；只允许每轮末尾的 1 秒心跳。
+        self.assertTrue(
+            all(s <= 1 for s in sleep_calls),
+            f"检测到疑似阻塞式退避 sleep 调用: {sleep_calls}",
+        )
+
+        # bad-host 应该在模拟运行期间被反复重试多次（证明退避是通过
+        # next_retry_at 时间戳推进的，而不是靠阻塞 sleep）。
+        self.assertGreater(start_tunnel_calls.count("bad-host"), 3)
+
+        # good-host 全程健康，不应被 bad-host 的退避拖慢初始化。
+        self.assertEqual(start_tunnel_calls.count("good-host"), 1)
+        self.assertEqual(manager.managed_tunnels["good-host"]["status"], "running")
+
+        # bad-host 的退避计数应随着反复失败持续增长。
+        self.assertGreater(manager.managed_tunnels["bad-host"]["retry_count"], 1)
+
+
+class RemoteTunnelHealthCheckTests(unittest.TestCase):
+    """修复点 3：remote 类型隧道不应被本地端口探测误判为僵死。"""
+
+    def test_remote_tunnel_skips_local_port_probe(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "remote-host": [
+                {
+                    "host": "remote-host",
+                    "type": "remote",
+                    "local_bind": "127.0.0.1:19003",
+                    "remote_bind": "127.0.0.1:19004",
+                }
+            ]
+        }
+
+        process = MagicMock()
+        process.poll.return_value = None  # 进程存活
+
+        def fake_sleep(seconds):
+            manager.running = False  # 跑一轮就停
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=20.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", return_value=process), \
+             patch.object(manager, "check_port_health", return_value=False) as mock_health, \
+             patch.object(manager, "shutdown"):
+            # step=20，两次 time.time() 调用后即超过 30 秒的健康检测间隔，
+            # 确保第一轮循环就会触发健康检测窗口。
+            manager.run()
+
+        mock_health.assert_not_called()
+        self.assertEqual(manager.managed_tunnels["remote-host"]["status"], "running")
+
+
+class CrashSafetyTests(unittest.TestCase):
+    """修复点：主循环遇到未预期异常时也要清理子进程、释放锁，不留孤儿/死锁。
+
+    注意：`check_port_health`/`_probe_tunnel_health` 抛出的异常现在会被
+    `_probe_after_connect` 就地捕获、当作"探测失败"处理（见
+    ImmediateProbeExceptionSafetyTests），不会再向上传播触发这里的
+    crash-safety 清理路径——这是有意的行为变化：单个 host 探测时的异常不该
+    让整个多主机 manager 崩溃退出。所以这里改用 `start_tunnel` 本身抛异常来
+    模拟"真正未预期、没有被任何地方捕获"的异常。
+    """
+
+    def test_unexpected_exception_cleans_up_and_reraises(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-a": [
+                {
+                    "host": "host-a",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19006",
+                    "remote_bind": "127.0.0.1:4",
+                }
+            ]
+        }
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=1.0)), \
+             patch("tunnel_manager.time.sleep"), \
+             patch.object(manager, "start_tunnel", side_effect=RuntimeError("boom")), \
+             patch.object(manager, "_terminate_all_tunnels") as mock_cleanup, \
+             patch.object(manager, "_release_lock") as mock_release:
+            with self.assertRaises(RuntimeError):
+                manager.run()
+
+        mock_cleanup.assert_called()
+        mock_release.assert_called()
+
+
+class RetryCountResetTimingTests(unittest.TestCase):
+    """修复点 2：retry_count 需持续健康超过阈值后才清零。"""
+
+    def _run_flaky_host(self, time_step, stop_after_sleeps):
+        """启动一个先失败两次、第三次才连上的主机，运行到指定的 sleep 次数。"""
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "flaky-host": [
+                {
+                    "host": "flaky-host",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19005",
+                    "remote_bind": "127.0.0.1:3",
+                }
+            ]
+        }
+
+        process = MagicMock()
+        process.poll.return_value = None  # 一旦连上就一直存活
+
+        sleep_calls = []
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= stop_after_sleeps:
+                manager.running = False
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=time_step)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", side_effect=[None, None, process]), \
+             patch.object(manager, "check_port_health", return_value=True), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        return manager
+
+    def test_retry_count_not_reset_shortly_after_reconnect(self):
+        # 小步长、少量循环：重连成功后经过的健康时间远小于 RETRY_RESET_AFTER_SECONDS。
+        manager = self._run_flaky_host(time_step=2.0, stop_after_sleeps=5)
+        info = manager.managed_tunnels["flaky-host"]
+        self.assertEqual(info["status"], "running")
+        self.assertGreater(
+            info["retry_count"], 0, "重连成功后不应立即清零 retry_count"
+        )
+
+    def test_retry_count_reset_after_sustained_health(self):
+        # 大步长、更多循环：确保重连后持续健康的时间超过 RETRY_RESET_AFTER_SECONDS。
+        manager = self._run_flaky_host(time_step=20.0, stop_after_sleeps=8)
+        info = manager.managed_tunnels["flaky-host"]
+        self.assertEqual(info["status"], "running")
+        self.assertEqual(
+            info["retry_count"], 0, "持续健康超过阈值后应清零 retry_count"
+        )
+
+
+class ImmediateProbeAfterConnectTests(unittest.TestCase):
+    """修复点：(re)连接成功后立即做一次健康探测，不必等下一个 30s 窗口。"""
+
+    def test_initial_start_failing_probe_is_treated_as_start_failure(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-a": [
+                {
+                    "host": "host-a",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19007",
+                    "remote_bind": "127.0.0.1:5",
+                }
+            ]
+        }
+        process = MagicMock()
+        process.poll.return_value = None  # 进程本身存活
+
+        def fake_sleep(seconds):
+            manager.running = False
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=1.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", return_value=process), \
+             patch.object(manager, "check_port_health", return_value=False), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        info = manager.managed_tunnels["host-a"]
+        # 进程虽然存活，但端口探测不通，应被视为启动失败并终止该进程。
+        process.terminate.assert_called()
+        self.assertIsNone(info["process"])
+        self.assertEqual(info["status"], "reconnecting")
+
+    def test_reconnect_failing_probe_counts_as_failed_attempt(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-b": [
+                {
+                    "host": "host-b",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19008",
+                    "remote_bind": "127.0.0.1:6",
+                }
+            ]
+        }
+
+        sleep_calls = []
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 5:
+                manager.running = False
+
+        # 初始启动失败（返回 None），随后每次“重连”都拿到一个存活进程，
+        # 但健康探测一直失败 -> 应该一直被当作重连失败，而不是变成 running。
+        reconnect_process = MagicMock()
+        reconnect_process.poll.return_value = None
+
+        def fake_start_tunnel(host_key, configs, hostname_index=0):
+            return reconnect_process
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=2.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", side_effect=fake_start_tunnel), \
+             patch.object(manager, "check_port_health", return_value=False), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        info = manager.managed_tunnels["host-b"]
+        self.assertEqual(info["status"], "reconnecting")
+        self.assertGreater(info["retry_count"], 0)
+
+
+class ImmediateProbeExceptionSafetyTests(unittest.TestCase):
+    """修复点：immediate probe 本身抛异常也不能让刚启动的进程变成孤儿。
+
+    `check_port_health` 抛出的任何异常都会被 `_probe_after_connect` 就地捕获
+    并当作"探测失败"处理，从而保证：1) 探测失败的进程一定会被 terminate；
+    2) 该 host 一定会被写入 managed_tunnels（而不是因为异常提前退出，
+    导致外层 `_terminate_all_tunnels` 遍历 managed_tunnels 时找不到它）。
+    """
+
+    def test_probe_exception_during_initial_start_still_terminates_and_records(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-a": [
+                {
+                    "host": "host-a",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19009",
+                    "remote_bind": "127.0.0.1:7",
+                }
+            ]
+        }
+        process = MagicMock()
+        process.poll.return_value = None
+
+        def fake_sleep(seconds):
+            manager.running = False
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=1.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", return_value=process), \
+             patch.object(manager, "check_port_health", side_effect=RuntimeError("boom")), \
+             patch.object(manager, "shutdown"):
+            # 不应该抛出异常传播到调用方。
+            manager.run()
+
+        # 进程必须被 terminate，且该 host 必须被记录进 managed_tunnels，
+        # 这样外层清理逻辑（_terminate_all_tunnels）才能找到并处理它。
+        process.terminate.assert_called()
+        self.assertIn("host-a", manager.managed_tunnels)
+        info = manager.managed_tunnels["host-a"]
+        self.assertIsNone(info["process"])
+        self.assertEqual(info["status"], "reconnecting")
+
+    def test_probe_exception_during_reconnect_still_terminates_and_schedules_retry(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-b": [
+                {
+                    "host": "host-b",
+                    "type": "local",
+                    "local_bind": "127.0.0.1:19010",
+                    "remote_bind": "127.0.0.1:8",
+                }
+            ]
+        }
+
+        sleep_calls = []
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            if len(sleep_calls) >= 5:
+                manager.running = False
+
+        reconnect_process = MagicMock()
+        reconnect_process.poll.return_value = None
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=2.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", side_effect=[None, reconnect_process]), \
+             patch.object(manager, "check_port_health", side_effect=RuntimeError("boom")), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        reconnect_process.terminate.assert_called()
+        info = manager.managed_tunnels["host-b"]
+        self.assertIsNone(info["process"])
+        self.assertEqual(info["status"], "reconnecting")
+        self.assertGreater(info["retry_count"], 0)
+
+
+class ConfigurableReconnectTuningTests(unittest.TestCase):
+    """修复点：health_check_interval / retry_reset_after_seconds / backoff_schedule
+    可通过 config.yaml 的 reconnect 段落覆盖，未配置时回退到模块级默认值。"""
+
+    def test_default_backoff_schedule_matches_original_hardcoded_sequence(self):
+        manager = _bare_manager()
+        # 未经过 __init__，应使用类级默认 backoff_schedule。
+        expected = [0, 5, 15, 30, 60, 120, 180, 180]
+        actual = [manager.calculate_backoff_delay(n) for n in range(len(expected))]
+        self.assertEqual(actual, expected)
+
+    def test_custom_backoff_schedule_is_honored(self):
+        manager = _bare_manager()
+        manager.backoff_schedule = (1, 2, 3)
+        self.assertEqual(manager.calculate_backoff_delay(0), 0)
+        self.assertEqual(manager.calculate_backoff_delay(1), 1)
+        self.assertEqual(manager.calculate_backoff_delay(2), 2)
+        self.assertEqual(manager.calculate_backoff_delay(3), 3)
+        self.assertEqual(manager.calculate_backoff_delay(10), 3, "超出表长应固定用最后一个值")
+
+    def test_apply_reconnect_tuning_overrides_from_config(self):
+        manager = _bare_manager()
+        manager._apply_reconnect_tuning({
+            "health_check_interval": 5,
+            "retry_reset_after_seconds": 10,
+            "backoff_schedule": [1, 2],
+        })
+        self.assertEqual(manager.health_check_interval, 5)
+        self.assertEqual(manager.retry_reset_after_seconds, 10)
+        self.assertEqual(manager.backoff_schedule, (1, 2))
+
+    def test_apply_reconnect_tuning_empty_keeps_defaults(self):
+        manager = _bare_manager()
+        manager._apply_reconnect_tuning({})
+        self.assertEqual(manager.health_check_interval, tunnel_manager.HEALTH_CHECK_INTERVAL)
+        self.assertEqual(manager.retry_reset_after_seconds, tunnel_manager.RETRY_RESET_AFTER_SECONDS)
+        self.assertEqual(manager.backoff_schedule, tunnel_manager.DEFAULT_BACKOFF_SCHEDULE)
+
+
+if __name__ == "__main__":
+    unittest.main()

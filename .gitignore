@@ -1,0 +1,29 @@
+# 本地知识库，不纳入版本控制
+.learnings/
+# Gemini 代理本地配置目录
+.gemini/
+# Claude Code 本地配置（settings.local.json 等），遵循全局 CLAUDE.md 约定
+.claude/
+
+# 真实配置（含真实 IP / SSH key 路径 / 用户名）—— 只提交 config.example.yaml
+config.yaml
+
+# 运行日志（按天轮转产物）
+tunnel_manager.log
+tunnel_manager.log.*
+tunnel_manager_test.log
+
+# Python 产物
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 编辑器/虚拟环境
+.vscode/
+.idea/
+.venv/
+venv/

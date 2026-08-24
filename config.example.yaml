@@ -1,0 +1,78 @@
+# SSH 隧道管理器配置示例
+# ----------------------------------------
+# 使用方法：把本文件复制为 config.yaml，再按需修改：
+#   cp config.example.yaml config.yaml
+# 然后编辑 config.yaml，把下面的占位符（example.com / your_ssh_user /
+# /path/to/your/private/key）替换为你自己的真实值。
+#
+# 真实 config.yaml 已加入 .gitignore，永远不会被提交到 git 仓库。
+# 这样做可以避免把真实的服务器 IP、用户名、SSH 私钥路径泄露到公开仓库。
+
+ssh_options:
+  ssh_command_path: /usr/bin/ssh
+  ServerAliveInterval: 20
+  ServerAliveCountMax: 3
+  ConnectTimeout: 10
+  KeepAlive: yes
+  UserKnownHostsFile: /dev/null
+  ExitOnForwardFailure: yes
+  StrictHostKeyChecking: "no"
+  TCPKeepAlive: "yes"
+  ForwardX11: "no"
+
+hosts_config:
+  # 场景 1：单 IP 主机
+  public-server:
+    hostname:
+      - example.com
+    user: "your_ssh_user"
+    port: 22
+    IdentityFile: "/path/to/your/private/key"
+
+  # 场景 2：多个入口的故障转移
+  # 连接失败时会按顺序轮询下面的主机名/IP
+  failover-server:
+    hostname:
+      - primary.example.com
+      - backup.example.com
+    user: "your_ssh_user"
+    port: 22
+    IdentityFile: "/path/to/your/private/key"
+
+  # 场景 3：经跳板机访问内网主机
+  internal-host:
+    hostname:
+      - 10.0.0.10
+    user: "your_ssh_user"
+    port: 22
+    IdentityFile: "/path/to/your/private/key"
+    # ProxyCommand 通过跳板机建立到内网主机的连接
+    ProxyCommand: "ssh -W %h:%p -i /path/to/bastion_key your_ssh_user@bastion.example.com"
+
+tunnels_config:
+  # 本地转发（-L）：把远端 80 端口映射到本地 8080
+  - host: "public-server"
+    type: "local"
+    local_bind: "127.0.0.1:8080"
+    remote_bind: "127.0.0.1:80"
+
+  # 远程转发（-R）：远端主机监听 9000，转发到本地 8000
+  - host: "public-server"
+    type: "remote"
+    local_bind: "127.0.0.1:8000"
+    remote_bind: "127.0.0.1:9000"
+
+  # 动态转发（-D）：在本地 1080 开启 SOCKS 代理
+  - host: "failover-server"
+    type: "dynamic"
+    local_bind: "127.0.0.1:1080"
+
+# 可选：覆盖健康检测 / 重连退避默认值
+# reconnect:
+#   health_check_interval: 30        # TCP 探测间隔（秒）
+#   retry_reset_after_seconds: 60    # 持续健康多久后清零退避计数
+#   backoff_schedule: [5, 15, 30, 60, 120, 180]  # 第 N 次重连的等待秒数
+
+logging:
+  log_file_path: "tunnel_manager.log"
+  backup_count: 3

@@ -24,6 +24,8 @@
     ```bash
     pip install -r requirements.txt
     ```
+3.  复制脱敏的 `config.example.yaml` 为 `config.yaml`，并按需修改（占位符 `example.com` / `your_ssh_user` / `/path/to/your/private/key` 替换为真实值）。**`config.yaml` 已加入 `.gitignore`，不会被提交。**
+3.  复制脱敏的 `config.example.yaml` 为 `config.yaml`，并按需修改（占位符 `example.com` / `your_ssh_user` / `/path/to/your/private/key` 替换为真实值）。**`config.yaml` 已加入 `.gitignore`，不会被提交。**
 
 ## 配置文件
 
