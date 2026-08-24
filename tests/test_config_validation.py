@@ -543,6 +543,76 @@ class CheckConfigValidationTests(unittest.TestCase):
         code = _run_check(Path(self.cfg_path))
         self.assertEqual(code, 1, "backoff_schedule 含 bool 元素应被拒绝")
 
+    def test_reconnect_backoff_schedule_float_item_rejected(self):
+        """backoff_schedule 的元素最终会原样赋给 calculate_backoff_delay 的
+        返回值，其类型注解是 int；混入 float 会让"注解是 int，实际可能是
+        float"的签名与行为不一致，因此在配置校验阶段就拒绝 float。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"backoff_schedule": [5.0, 15, 30]}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "backoff_schedule 含 float 元素应被拒绝")
+
+    def test_reconnect_health_check_interval_float_accepted(self):
+        """health_check_interval/retry_reset_after_seconds 只在 Python 侧做
+        数值比较，不会被渲染进 ssh 命令行，允许 float（与 backoff_schedule
+        不同，那个必须是 int）。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"health_check_interval": 12.5}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0, "health_check_interval 为 float 应被接受")
+
+    # --- host/ssh_options 级 ssh 选项拒绝 float（会渲染成非法的 -o Key=0.0） ---
+
+    def test_host_option_float_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                hosts_config={
+                    "test-host": {
+                        "hostname": ["127.0.0.1"],
+                        "user": "nobody",
+                        "ServerAliveCountMax": 3.0,
+                    }
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "host 级 ssh 选项值为 float 应被拒绝")
+
+    def test_ssh_options_option_float_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                ssh_options={
+                    "ssh_command_path": "/usr/bin/ssh",
+                    "ServerAliveInterval": 20.0,
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "ssh_options 中 float 选项值应返回 1")
+
+    def test_host_option_int_still_accepted(self):
+        """int（包括 0）仍然合法，不应被上面拒绝 float 的改动误伤。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                hosts_config={
+                    "test-host": {
+                        "hostname": ["127.0.0.1"],
+                        "user": "nobody",
+                        "ServerAliveInterval": 0,
+                    }
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0, "int（含 0）的 host 级 ssh 选项应通过校验")
+
 
 if __name__ == "__main__":
     unittest.main()

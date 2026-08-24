@@ -186,6 +186,44 @@ class CheckPortHealthProbeTargetTests(unittest.TestCase):
         addr = self._probe(self.manager, "127.0.0.1:19999")
         self.assertEqual(addr, ("127.0.0.1", 19999))
 
+    def test_unexpected_exception_logs_actual_probe_host_not_hardcoded(self):
+        """探测时若遇到非常规异常，日志里报告的地址必须是实际探测的
+        probe_host，而不是硬编码的 127.0.0.1——否则运维照着日志去查
+        127.0.0.1 会根本查不到，误导排障方向。"""
+        # check_port_health 把普通 OSError 当作预期内的连接失败静默返回
+        # False，只有非 OSError 的异常才会走到打日志的分支，因此这里故意
+        # 抛一个 RuntimeError 来模拟"非常规异常"。
+        def boom_unexpected(addr, timeout):
+            raise RuntimeError("simulated unexpected failure")
+
+        with patch("tunnel_manager.socket.create_connection", side_effect=boom_unexpected), \
+             patch("tunnel_manager.logging.error") as mock_log_error:
+            result = self.manager.check_port_health("192.168.1.5:9090")
+
+        self.assertFalse(result)
+        mock_log_error.assert_called_once()
+        (logged_msg,), _ = mock_log_error.call_args
+        self.assertIn("192.168.1.5:9090", logged_msg)
+        self.assertNotIn("127.0.0.1", logged_msg)
+
+
+class ProbeAfterConnectLoggingTests(unittest.TestCase):
+    """_probe_after_connect 捕获异常时应记录完整堆栈，而不是只记 repr(e)，
+    这样"探测代码本身的 bug"和"普通的连接失败"在日志里才能被区分开。"""
+
+    def test_logs_full_traceback_via_logging_exception(self):
+        manager = TunnelManager.__new__(TunnelManager)
+        with patch.object(manager, "_probe_tunnel_health", side_effect=RuntimeError("boom")), \
+             patch("tunnel_manager.logging.exception") as mock_log_exception, \
+             patch("tunnel_manager.logging.error") as mock_log_error:
+            result = manager._probe_after_connect("host-x", [])
+
+        self.assertFalse(result)
+        # 必须调用 logging.exception（会自动带上完整堆栈），而不是只调用
+        # logging.error 记一句 repr(e)。
+        mock_log_exception.assert_called_once()
+        mock_log_error.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

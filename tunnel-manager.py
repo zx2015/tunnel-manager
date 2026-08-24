@@ -206,12 +206,19 @@ class TunnelManager:
         """
         def _is_valid_ssh_option_scalar(v):
             """host/ssh_options 里最终会被拼成 `-o key=value` 的字段值必须是
-            非空标量：bool 按 yes/no 处理都合法；int/float 允许 0（很多 ssh 选项
-            用 0 表示"禁用"，比如 ServerAliveInterval=0 是合法值，不应该被拒绝）；
-            但空字符串几乎不可能是任何 ssh 选项的合法取值，直接拒绝。"""
+            非空标量：bool 按 yes/no 处理都合法；int 允许 0（很多 ssh 选项用 0
+            表示"禁用"，比如 ServerAliveInterval=0 是合法值，不应该被拒绝）；
+            但空字符串几乎不可能是任何 ssh 选项的合法取值，直接拒绝。
+
+            注意：故意不接受 float。OpenSSH 的整数类选项（ServerAliveInterval、
+            ConnectTimeout 等）期望的是整数字面量，`-o Key=0.0` 这种浮点数
+            字面量会被部分 ssh 版本拒绝，且报错只体现为 start_tunnel 里笼统的
+            "SSH 退出码: 255"（stderr 已重定向到 DEVNULL），运维很难定位到具体
+            是哪个 -o 参数的浮点值导致。与其运行时才暴露，不如在配置校验阶段
+            直接拒绝 float，逼用户写成整数。"""
             if isinstance(v, bool):
                 return True
-            if isinstance(v, (int, float)):
+            if isinstance(v, int):
                 return True
             if isinstance(v, str):
                 return v != ''
@@ -234,7 +241,7 @@ class TunnelManager:
             if not _is_valid_ssh_option_scalar(opt_value):
                 raise ValueError(
                     f'ssh_options 的 {opt_key} 选项值必须是非空标量 '
-                    f'(str/int/float/bool)，得到 {opt_value!r}；'
+                    f'(str/int/bool，不接受 float)，得到 {opt_value!r}；'
                     f'该值会被合并为 ssh -o {opt_key}=value 参数'
                 )
 
@@ -260,7 +267,7 @@ class TunnelManager:
                 if not _is_valid_ssh_option_scalar(opt_value):
                     raise ValueError(
                         f'host [{host_key}] 的 {opt_key} 选项值必须是非空标量 '
-                        f'(str/int/float/bool)，得到 {opt_value!r}；'
+                        f'(str/int/bool，不接受 float)，得到 {opt_value!r}；'
                         f'该值会被合并为 ssh -o {opt_key}=value 参数'
                     )
 
@@ -331,6 +338,16 @@ class TunnelManager:
             def _is_nonnegative_number(v):
                 return isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0
 
+            def _is_nonnegative_int(v):
+                # backoff_schedule 的每个元素最终会原样赋给 calculate_backoff_delay
+                # 的返回值，其类型注解是 int；health_check_interval/
+                # retry_reset_after_seconds 只在 Python 侧做数值比较，允许 float
+                # 无妨，但 backoff_schedule 里混入 float 会让"标注是 int，实际
+                # 可能是 float"这类签名与行为不一致的问题从这里传导出去
+                # （mypy/pyright 等静态检查、或依赖返回类型是 int 的调用方都会被
+                # 误导）。因此这里单独要求必须是 int，逼用户写整数秒数。
+                return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
             if 'health_check_interval' in reconnect_cfg:
                 if not _is_positive_number(reconnect_cfg['health_check_interval']):
                     raise ValueError('reconnect.health_check_interval 必须是正数（秒）')
@@ -341,8 +358,8 @@ class TunnelManager:
                 schedule = reconnect_cfg['backoff_schedule']
                 if not isinstance(schedule, list) or not schedule:
                     raise ValueError('reconnect.backoff_schedule 必须是非空列表')
-                if not all(_is_nonnegative_number(v) for v in schedule):
-                    raise ValueError('reconnect.backoff_schedule 的每个元素必须是非负数（秒）')
+                if not all(_is_nonnegative_int(v) for v in schedule):
+                    raise ValueError('reconnect.backoff_schedule 的每个元素必须是非负整数（秒）')
 
     def _check_config(self, config_path: Optional[str] = None) -> int:
         """仅加载并验证配置文件，供 --check-config 子命令使用。
@@ -429,7 +446,7 @@ class TunnelManager:
         except Exception as e:
             # 真正意外的异常（例如文件描述符耗尽等资源类错误），单独记录，
             # 避免和上面"服务未就绪"这种预期内的情况混在一起，难以区分根因。
-            logging.error(f'探测 127.0.0.1:{port} 时出现未预期异常: {e!r}')
+            logging.error(f'探测 {probe_host}:{port} 时出现未预期异常: {e!r}')
             return False
 
     def _probe_tunnel_health(self, host_key: str, configs: List[dict]) -> bool:
@@ -629,11 +646,18 @@ class TunnelManager:
         `_validate_config`），一律当作探测失败处理，保证调用方一定能继续走到
         "该 terminate 就 terminate、该记录进 managed_tunnels 就记录" 的收尾逻辑，
         不会因为一次异常就把刚拉起来的 SSH 子进程漏掉、变成孤儿进程。
+
+        注意：这里记录的是完整堆栈（`logging.exception`），而不是只记
+        `repr(e)`。探测代码本身的 bug（而不是"远端服务真的没起来"）在这里
+        表现完全一样——都是"探测失败"——如果只留一句 repr(e)，出现这种自身
+        代码缺陷时会很难和正常的连接失败区分开；完整堆栈能让排查时一眼看出
+        异常是发生在探测逻辑内部（说明代码本身有问题），而不是普通的
+        connection refused/timeout。
         """
         try:
             return self._probe_tunnel_health(host_key, configs)
-        except Exception as e:
-            logging.error(f'主机 [{host_key}] 连接后立即探测时发生未预期异常，视为不健康: {e!r}')
+        except Exception:
+            logging.exception(f'主机 [{host_key}] 连接后立即探测时发生未预期异常，视为不健康')
             return False
 
     def _terminate_process_safely(self, host_key: str, process: subprocess.Popen) -> None:
@@ -827,8 +851,23 @@ def main():
             manager.config_path = script_dir / 'config.yaml'
         sys.exit(manager._check_config(manager.config_path))
 
-    manager = TunnelManager(args.config_path) if args.config_path else TunnelManager()
-    manager.run()
+    try:
+        manager = TunnelManager(args.config_path) if args.config_path else TunnelManager()
+        manager.run()
+    except SystemExit:
+        # _acquire_lock / load_config 等已经主动调用过 sys.exit() 并打印过
+        # 友好提示，直接放行，不要在这里重新包装成"未预期错误"。
+        raise
+    except Exception as e:
+        # 兜底：__init__ 中 load_config/_acquire_lock 之后的任何一步（例如
+        # _group_tunnels_by_host、_setup_signal_handlers 在受限环境下抛出的
+        # ValueError）或 run() 本身的未预期异常，都不应该以一长串裸 Python
+        # traceback 甩给用户；这里打印一行友好说明到 stderr，完整堆栈仍写入
+        # 日志（此时 setup_logging 必然已经跑过，因为它在 __init__ 里排在
+        # 这些步骤之前）供事后排查。
+        print(f'tunnel-manager 启动或运行时发生未预期错误: {e}', file=sys.stderr)
+        logging.exception('tunnel-manager 启动或运行时捕获到未预期异常')
+        sys.exit(1)
 
 if __name__ == '__main__':
     main()

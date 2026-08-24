@@ -159,6 +159,32 @@ class MainCLIArgumentTests(unittest.TestCase):
                     mock_init.assert_called_once_with("/tmp/some-config.yaml")
                     mock_run.assert_called_once()
 
+    def test_unexpected_exception_from_init_becomes_friendly_exit_1(self):
+        """__init__/run() 抛出的未预期异常不应该以裸 Python traceback 甩给用户，
+        而应该被 main() 顶层捕获，翻译成 stderr 一行说明 + exit code 1。"""
+        with patch.object(sys, "argv", ["tunnel-manager.py", "/tmp/some-config.yaml"]):
+            with patch.object(TunnelManager, "__init__", side_effect=ValueError("boom")):
+                with self.assertRaises(SystemExit) as ctx:
+                    tunnel_manager.main()
+                self.assertEqual(ctx.exception.code, 1)
+
+    def test_unexpected_exception_from_run_becomes_friendly_exit_1(self):
+        with patch.object(sys, "argv", ["tunnel-manager.py", "/tmp/some-config.yaml"]):
+            with patch.object(TunnelManager, "__init__", return_value=None):
+                with patch.object(TunnelManager, "run", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(SystemExit) as ctx:
+                        tunnel_manager.main()
+                    self.assertEqual(ctx.exception.code, 1)
+
+    def test_intentional_sys_exit_from_init_passes_through_unchanged(self):
+        """_acquire_lock 等主动调用的 sys.exit(2)/(3) 应该原样传播，
+        不应被 main() 的兜底 except Exception 拦截或改写退出码。"""
+        with patch.object(sys, "argv", ["tunnel-manager.py", "/tmp/some-config.yaml"]):
+            with patch.object(TunnelManager, "__init__", side_effect=SystemExit(2)):
+                with self.assertRaises(SystemExit) as ctx:
+                    tunnel_manager.main()
+                self.assertEqual(ctx.exception.code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
