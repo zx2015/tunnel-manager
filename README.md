@@ -37,6 +37,22 @@
 | `hosts_config` | 主机定义。`hostname` 支持数组，用于故障转移；`user`/`port`/`IdentityFile` 按主机覆盖全局。 |
 | `tunnels_config` | 隧道列表，每条引用 `hosts_config` 中的 `host` 别名，并指定 `type` / `local_bind` / `remote_bind`。 |
 | `logging` | `log_file_path`（相对路径会自动以脚本目录为基准）和 `backup_count`。 |
+| `reconnect`（可选） | 健康检测与重连退避的可调参数，见下。缺省时使用内置默认值。 |
+
+`reconnect` 段落（全部可选，缺省则用内置默认值）：
+
+| 字段 | 说明 | 默认值 |
+|------|------|--------|
+| `health_check_interval` | 每隔多少秒对本地绑定端口做一次 TCP 连通性探测。 | `30` |
+| `retry_reset_after_seconds` | 重连成功后需要持续健康多久才清零退避计数（避免刚重连成功就重置导致的重连风暴）。 | `60` |
+| `backoff_schedule` | 第 N 次连续失败对应的等待秒数列表；超出表长后固定使用最后一个值。 | `[5, 15, 30, 60, 120, 180]` |
+
+```yaml
+reconnect:
+  health_check_interval: 30
+  retry_reset_after_seconds: 60
+  backoff_schedule: [5, 15, 30, 60, 120, 180]
+```
 
 ### 配置校验规则
 
@@ -52,6 +68,8 @@
 - 隧道引用的 `host` 未在 `hosts_config` 中定义。
 - `local` / `dynamic` 隧道使用了重复的 `local_bind`（本地监听端口冲突）。
 - 同一 `host` 下的 `remote` 隧道使用了重复的 `remote_bind`（远端监听端口冲突）。
+- `reconnect`（若存在）不是字典；或 `health_check_interval` 不是正数；或
+  `retry_reset_after_seconds` 是负数；或 `backoff_schedule` 不是非空的数字列表。
 
 注意：`remote` 隧道的 `local_bind` 是本地目标服务地址，不是本地监听端口；不同远端主机可以反向转发到同一个本地服务，例如多台远端机器都转发到本机 `127.0.0.1:8080`。
 

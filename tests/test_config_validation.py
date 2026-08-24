@@ -367,6 +367,90 @@ class CheckConfigValidationTests(unittest.TestCase):
         code = _run_check(Path(self.cfg_path))
         self.assertEqual(code, 1, "hostname 为空应返回 1")
 
+    # --- host 级 ssh 选项覆盖必须是非空标量 ---
+
+    def test_host_option_non_scalar_rejected(self):
+        """host 上除 hostname/user/port 外的字段会被合并为 `-o key=value`，
+        非标量（如 list/dict）应被拒绝，防止生成非法 ssh 命令或掩盖拼写错误。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                hosts_config={
+                    "test-host": {
+                        "hostname": ["127.0.0.1"],
+                        "user": "nobody",
+                        "ProxyCommand": ["not", "a", "string"],
+                    }
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "非标量的 host 级 ssh 选项应返回 1")
+
+    def test_host_option_empty_string_rejected(self):
+        """host 级 ssh 选项值为空字符串应被拒绝（几乎不可能是合法 ssh 取值）。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                hosts_config={
+                    "test-host": {
+                        "hostname": ["127.0.0.1"],
+                        "user": "nobody",
+                        "ServerAliveCountMax": "",
+                    }
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "空字符串的 host 级 ssh 选项应返回 1")
+
+    def test_host_option_scalar_accepted(self):
+        """标量的 host 级 ssh 选项覆盖（如 ProxyCommand 字符串）应被接受，
+        包括 falsy 但合法的数值如 0（例如 ServerAliveInterval=0 是合法 ssh 取值）。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                hosts_config={
+                    "test-host": {
+                        "hostname": ["127.0.0.1"],
+                        "user": "nobody",
+                        "ProxyCommand": "connect-proxy -H proxy:8080 %h %p",
+                        "ServerAliveInterval": 0,
+                    }
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0, "标量（含 falsy 数值）的 host 级 ssh 选项应通过校验")
+
+    # --- ssh_options 全局字段也必须是非空标量 ---
+
+    def test_ssh_options_option_empty_string_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                ssh_options={
+                    "ssh_command_path": "/usr/bin/ssh",
+                    "ServerAliveCountMax": "",
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "ssh_options 中空字符串选项值应返回 1")
+
+    def test_ssh_options_option_non_scalar_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                ssh_options={
+                    "ssh_command_path": "/usr/bin/ssh",
+                    "ServerAliveInterval": {"nested": "dict"},
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "ssh_options 中非标量选项值应返回 1")
+
     # --- 合法配置仍通过（防回归） ---
 
     def test_valid_config_still_passes(self):
@@ -374,6 +458,90 @@ class CheckConfigValidationTests(unittest.TestCase):
         _write_yaml(Path(self.cfg_path), _make_config())
         code = _run_check(Path(self.cfg_path))
         self.assertEqual(code, 0, "合法配置应返回 0")
+
+    # --- 可选的 reconnect 段落 ---
+
+    def test_reconnect_section_absent_still_passes(self):
+        """不写 reconnect 段落应继续通过（完全可选，向后兼容）。"""
+        _write_yaml(Path(self.cfg_path), _make_config())
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0)
+
+    def test_reconnect_valid_overrides_accepted(self):
+        """合法的 reconnect 覆盖值应被接受。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(
+                reconnect={
+                    "health_check_interval": 15,
+                    "retry_reset_after_seconds": 120,
+                    "backoff_schedule": [2, 4, 8],
+                }
+            ),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0, "合法的 reconnect 覆盖值应通过校验")
+
+    def test_reconnect_null_is_treated_as_absent(self):
+        """reconnect: null（YAML 里写 ~ 或空）应等同于没写，不报错。"""
+        _write_yaml(Path(self.cfg_path), _make_config(reconnect=None))
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 0, "reconnect: null 应视为未配置")
+
+    def test_reconnect_not_dict_rejected(self):
+        _write_yaml(Path(self.cfg_path), _make_config(reconnect=[1, 2, 3]))
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "reconnect 不是字典应返回 1")
+
+    def test_reconnect_health_check_interval_must_be_positive(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"health_check_interval": 0}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "health_check_interval=0 应被拒绝")
+
+    def test_reconnect_health_check_interval_bool_rejected(self):
+        """bool 是 int 子类，isinstance(True, int) 为 True；必须显式排除 bool，
+        否则 `health_check_interval: true` 会被当成 1 静默通过。"""
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"health_check_interval": True}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "health_check_interval 为 bool 应被拒绝")
+
+    def test_reconnect_retry_reset_after_seconds_negative_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"retry_reset_after_seconds": -1}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "retry_reset_after_seconds 为负数应被拒绝")
+
+    def test_reconnect_backoff_schedule_empty_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"backoff_schedule": []}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "backoff_schedule 为空列表应被拒绝")
+
+    def test_reconnect_backoff_schedule_non_numeric_item_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"backoff_schedule": [5, "oops", 30]}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "backoff_schedule 含非数字元素应被拒绝")
+
+    def test_reconnect_backoff_schedule_bool_item_rejected(self):
+        _write_yaml(
+            Path(self.cfg_path),
+            _make_config(reconnect={"backoff_schedule": [5, True, 30]}),
+        )
+        code = _run_check(Path(self.cfg_path))
+        self.assertEqual(code, 1, "backoff_schedule 含 bool 元素应被拒绝")
 
 
 if __name__ == "__main__":

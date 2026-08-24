@@ -384,10 +384,17 @@ class ImmediateProbeExceptionSafetyTests(unittest.TestCase):
 
         reconnect_process = MagicMock()
         reconnect_process.poll.return_value = None
+        call_count = {"n": 0}
+
+        def fake_start_tunnel(host_key, configs, hostname_index=0):
+            call_count["n"] += 1
+            if call_count["n"] == 1:
+                return None
+            return reconnect_process
 
         with patch("tunnel_manager.time.time", side_effect=_counting_time(step=2.0)), \
              patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
-             patch.object(manager, "start_tunnel", side_effect=[None, reconnect_process]), \
+             patch.object(manager, "start_tunnel", side_effect=fake_start_tunnel), \
              patch.object(manager, "check_port_health", side_effect=RuntimeError("boom")), \
              patch.object(manager, "shutdown"):
             manager.run()
