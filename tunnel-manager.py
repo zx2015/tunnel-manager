@@ -387,9 +387,9 @@ class TunnelManager:
         # IPv6 地址（如 "::1"，缺少端口会在这里被当作格式错误直接拒绝）。
         bind_str = str(bind_str)
         if ':' in bind_str:
-            _, _, port_str = bind_str.rpartition(':')
+            host_part, _, port_str = bind_str.rpartition(':')
         else:
-            port_str = bind_str
+            host_part, port_str = '', bind_str
         try:
             port = int(port_str)
         except ValueError:
@@ -399,13 +399,27 @@ class TunnelManager:
             )
             return False
 
+        # 确定实际探测的目标地址：
+        # - 裸端口 / "0.0.0.0"（IPv4 通配地址）：ssh 监听所有网卡（含回环），
+        #   用 127.0.0.1 探测即可，这是绝大多数配置（包括本项目 config.yaml
+        #   示例）实际使用的场景。
+        # - "::"（IPv6 通配地址）：对应用 ::1 探测，避免在纯 IPv6 或双栈被
+        #   禁用的环境下，硬编码 IPv4 的 127.0.0.1 探测不到 IPv6-only 的监听。
+        # - 其它具体地址（如 127.0.0.1、192.168.x.x）：直接探测配置里写的
+        #   那个地址，不再一律强制改探 127.0.0.1——避免在受限网络命名空间
+        #   等场景下，"实际能连通但探测硬编码地址连不通"导致的误杀重启。
+        if host_part in ('', '0.0.0.0'):
+            probe_host = '127.0.0.1'
+        elif host_part == '::':
+            probe_host = '::1'
+        else:
+            probe_host = host_part
+
         try:
-            # 探测时始终使用 localhost，因为 0.0.0.0 可能在某些环境下不可直接连接。
-            # 超时设置得较短，因为探测目标始终是本机 127.0.0.1：真正监听的端口
-            # 通常瞬间响应，未监听的端口会立即收到 RST（ECONNREFUSED），1 秒的
-            # 超时只在极少数异常场景下才会真正等满，缩短它可以降低单个巡检周期
-            # 被拖慢的上限。
-            with socket.create_connection(('127.0.0.1', port), timeout=1):
+            # 超时设置得较短：真正监听的端口通常瞬间响应，未监听的端口会立即
+            # 收到 RST（ECONNREFUSED），1 秒的超时只在极少数异常场景下才会真正
+            # 等满，缩短它可以降低单个巡检周期被拖慢的上限。
+            with socket.create_connection((probe_host, port), timeout=1):
                 return True
         except OSError:
             # 最常见、预期内的情形：端口未监听 / 连接被拒绝 / 超时，
@@ -436,8 +450,21 @@ class TunnelManager:
                 return False
         return True
 
-    def build_ssh_command(self, host_key: str, configs: List[dict], hostname_index: int = 0) -> List[str]:
-        """为特定主机的所有隧道构建合并后的 SSH 命令"""
+    def build_ssh_command(self, host_key: str, configs: List[dict], hostname_index: int = 0,
+                           redact: bool = False) -> List[str]:
+        """为特定主机的所有隧道构建合并后的 SSH 命令。
+
+        `redact=True` 时，`-o` 选项值和 `-i` 身份文件路径会被替换成 '***'，
+        用于生成可安全写进 INFO 级别日志的版本。这里选择在构造命令的同时直接
+        替换敏感值，而不是先构造出完整命令、再事后扫描 argv 猜测哪些 token 是
+        敏感值（后者曾经是实现方式，但如果 `port`/`IdentityFile`
+        这类未经强类型校验的字段恰好取值为 '-i'/'-o' 这样的字符串，
+        会让基于"看到 -i/-o 就打码下一个 token"的状态机被这些看起来像
+        参数的普通值误触发，导致真正的敏感值反而没被打码、或者打码了错误的
+        token）。在构造时就知道每个值的身份（是 -o 的值？是 -i 的值？还是
+        端口/转发地址这类本就不敏感的值？），可以彻底避免这类基于位置推断的
+        歧义，无论用户在配置里写了什么奇怪的字符串都不受影响。
+        """
         host_config = self.hosts_config[host_key]
 
         # 合并 SSH 选项，主机配置优先级高于全局配置
@@ -454,22 +481,27 @@ class TunnelManager:
 
         cmd = [ssh_command]
 
-        # 添加 SSH 参数
+        # 添加 SSH 参数（-o 的值可能包含 ProxyCommand 里嵌的代理凭据等敏感信息）
         for key, value in ssh_params.items():
-            if isinstance(value, bool):
-                cmd.extend(['-o', f'{key}=yes' if value else f'{key}=no'])
+            if redact:
+                rendered = '***'
+            elif isinstance(value, bool):
+                rendered = 'yes' if value else 'no'
             else:
-                cmd.extend(['-o', f'{key}={value}'])
+                rendered = str(value)
+            cmd.extend(['-o', f'{key}={rendered}'])
 
-        # 添加端口
+        # 添加端口（不敏感，config.yaml 里本就明文存在，redact 时也原样保留）
         if 'port' in host_config:
             cmd.extend(['-p', str(host_config['port'])])
 
-        # 添加身份文件
+        # 添加身份文件（路径可能暴露账号/项目信息，redact 时打码）
         if identity_file:
-            cmd.extend(['-i', str(Path(identity_file).expanduser())])
+            rendered_identity = '***' if redact else str(Path(identity_file).expanduser())
+            cmd.extend(['-i', rendered_identity])
 
-        # 添加该主机下的所有转发参数 (方案 A 合并逻辑)
+        # 添加该主机下的所有转发参数 (方案 A 合并逻辑)——本就在 config.yaml
+        # 里明文存在，不敏感，redact 时也原样保留。
         for tunnel_config in configs:
             t_type = tunnel_config['type']
             l_bind = tunnel_config['local_bind']
@@ -492,32 +524,12 @@ class TunnelManager:
 
         return cmd
 
-    @staticmethod
-    def _redact_ssh_command_for_log(cmd: List[str]) -> str:
-        """把 ssh 命令行中可能包含敏感信息的部分打码，用于 INFO 级别日志。
-
-        `-i`（身份文件路径）和 `-o`（ssh 选项，值可能包含 ProxyCommand 里嵌的
-        代理凭据等）的值被替换成 '***'；host/port/转发地址等本来就在
-        config.yaml 里明文存在，不算额外泄露，原样保留。需要完整命令排查
-        问题时可以把日志级别调到 DEBUG（见 start_tunnel）。
-        """
-        redacted = []
-        redact_next = False
-        for part in cmd:
-            if redact_next:
-                redacted.append('***')
-                redact_next = False
-                continue
-            redacted.append(part)
-            if part in ('-i', '-o'):
-                redact_next = True
-        return ' '.join(redacted)
-
     def start_tunnel(self, host_key: str, configs: List[dict], hostname_index: int = 0) -> Optional[subprocess.Popen]:
         """启动合并后的 SSH 进程"""
         try:
             cmd = self.build_ssh_command(host_key, configs, hostname_index)
-            logging.info(f'启动主机 [{host_key}] 的合并隧道: {self._redact_ssh_command_for_log(cmd)}')
+            redacted_cmd = self.build_ssh_command(host_key, configs, hostname_index, redact=True)
+            logging.info(f'启动主机 [{host_key}] 的合并隧道: {" ".join(redacted_cmd)}')
             # 完整命令（含 -i/-o 明文取值）只在 DEBUG 级别输出，默认日志级别为
             # INFO 不会写进 tunnel_manager.log；需要排查 ssh 参数问题时临时调低
             # 根 logger 级别即可看到。
@@ -654,7 +666,6 @@ class TunnelManager:
             # running 标记，如果启动阶段收到了关闭信号就立即停止启动更多 host
             # 并转入清理，不必等剩余 host 都跑完 1.5s 探活。真正把启动阶段变成
             # 并发（每个 host 一个线程）是更彻底的解法，但改动更大，此处从简。
-            now = time.time()
             for host_key, configs in self.grouped_configs.items():
                 if not self.running:
                     break
@@ -669,6 +680,12 @@ class TunnelManager:
                     logging.warning(f'主机 [{host_key}] 启动后立即探测发现隧道不通，视为启动失败')
                     self._terminate_process_safely(host_key, process)
                     process = None
+                # 注意：now 必须在每个 host 处理完（start_tunnel 的 ~1.5s 存活确认 +
+                # 可能的立即探测）之后才取值，不能在整个启动循环开始前只取一次——
+                # 否则 host 数较多、串行启动耗时较长时，后面的 host 会得到一个
+                # 明显早于其真实启动时刻的 connected_since/last_health_check，
+                # 导致 retry_reset_after_seconds 的清零窗口被错误地提前触发。
+                now = time.time()
                 self.managed_tunnels[host_key] = {
                     'process': process,
                     'configs': configs,
@@ -734,7 +751,11 @@ class TunnelManager:
                     info['connected_since'] = None
                     info['status'] = 'reconnecting'
                     delay = self.calculate_backoff_delay(info['retry_count'])
-                    info['next_retry_at'] = now + delay
+                    # 用重新读取的时间戳而不是本次循环开头的 now：如果上面走了
+                    # health_ok 探测分支（占用最多约 1 个探测超时）或强杀僵死进程
+                    # 的 terminate/wait(3s)，now 到这里已经不够新鲜，直接用它会让
+                    # 退避窗口被略微提前结束。
+                    info['next_retry_at'] = time.time() + delay
                     if delay > 0:
                         logging.info(f'等待 {delay} 秒后为主机 [{host_key}] 尝试重连（不阻塞其它主机）...')
                     continue

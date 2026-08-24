@@ -51,6 +51,49 @@ def _counting_time(start=1000.0, step=1.0):
     return _time
 
 
+class StartupTimestampAccuracyTests(unittest.TestCase):
+    """修复点：串行启动多个 host 时，每个 host 的 connected_since/
+    last_health_check 必须反映它自己实际完成启动的时刻，而不是整个启动循环
+    开始前只抓的那一个共享时间戳（否则 host 越多，越靠后的 host 的时间戳
+    越不准，retry_reset_after_seconds 的清零窗口会被提前触发）。"""
+
+    def test_each_host_gets_its_own_fresh_timestamp(self):
+        manager = _bare_manager()
+        manager.grouped_configs = {
+            "host-1": [{"host": "host-1", "type": "local",
+                        "local_bind": "127.0.0.1:19101", "remote_bind": "127.0.0.1:1"}],
+            "host-2": [{"host": "host-2", "type": "local",
+                        "local_bind": "127.0.0.1:19102", "remote_bind": "127.0.0.1:2"}],
+            "host-3": [{"host": "host-3", "type": "local",
+                        "local_bind": "127.0.0.1:19103", "remote_bind": "127.0.0.1:3"}],
+        }
+
+        process = MagicMock()
+        process.poll.return_value = None
+
+        def fake_sleep(seconds):
+            manager.running = False
+
+        with patch("tunnel_manager.time.time", side_effect=_counting_time(step=5.0)), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", return_value=process), \
+             patch.object(manager, "check_port_health", return_value=True), \
+             patch.object(manager, "shutdown"):
+            manager.run()
+
+        timestamps = [
+            manager.managed_tunnels[h]["connected_since"]
+            for h in ("host-1", "host-2", "host-3")
+        ]
+        # 每个 host 的时间戳必须严格递增（反映各自实际完成启动的先后顺序），
+        # 而不是全部相等（旧行为：只在循环开始前取一次 now）。
+        self.assertEqual(len(set(timestamps)), 3, f"时间戳应互不相同: {timestamps}")
+        self.assertEqual(timestamps, sorted(timestamps))
+        for h in ("host-1", "host-2", "host-3"):
+            info = manager.managed_tunnels[h]
+            self.assertEqual(info["connected_since"], info["last_health_check"])
+
+
 class NonBlockingBackoffTests(unittest.TestCase):
     """修复点 1：一个主机的退避等待不能阻塞其它主机的监控。"""
 
@@ -188,6 +231,79 @@ class CrashSafetyTests(unittest.TestCase):
 
         mock_cleanup.assert_called()
         mock_release.assert_called()
+
+
+class NextRetryAtFreshnessTests(unittest.TestCase):
+    """修复点 3：故障刚被发现时计算 next_retry_at 应该用当下最新的时间，而不是
+    本次 _monitor_tick 循环刚进入该 host 时读到的、可能已经因为健康探测
+    耗时而过期的 now。"""
+
+    def test_next_retry_at_uses_fresh_timestamp_not_stale_now(self):
+        manager = _bare_manager()
+        manager.health_check_interval = 0  # 确保第一次 tick 就触发健康探测
+        manager.retry_reset_after_seconds = tunnel_manager.RETRY_RESET_AFTER_SECONDS
+        manager.backoff_schedule = tunnel_manager.DEFAULT_BACKOFF_SCHEDULE
+        manager.grouped_configs = {
+            "host-a": [{"host": "host-a", "type": "local",
+                        "local_bind": "127.0.0.1:19201", "remote_bind": "127.0.0.1:1"}],
+        }
+
+        process = MagicMock()
+        process.poll.return_value = None
+
+        time_calls = {"n": 0}
+
+        def fake_time():
+            time_calls["n"] += 1
+            return 1000.0 + time_calls["n"]  # 每调用一次前进 1 秒
+
+        def fake_sleep(seconds):
+            manager.running = False
+
+        # check_port_health 本身也会推进"时间"，模拟探测本身耗时；
+        # 探测发生在 now 被读取之后，所以探测期间流逝的时间不应该被忽略。
+        def slow_check_port_health(bind_str):
+            tunnel_manager.time.time()
+            tunnel_manager.time.time()
+            return False
+
+        with patch("tunnel_manager.time.time", side_effect=fake_time), \
+             patch("tunnel_manager.time.sleep", side_effect=fake_sleep), \
+             patch.object(manager, "start_tunnel", return_value=process), \
+             patch.object(manager, "check_port_health", side_effect=slow_check_port_health), \
+             patch.object(manager, "shutdown"):
+            # 先跑一次 run() 的等价流程：手动布置一个"已存活"的 host，直接调用
+            # _monitor_tick 而不经过 run() 的启动阶段，避免启动阶段也消耗
+            # fake_time 调用次数、干扰断言。
+            manager.managed_tunnels["host-a"] = {
+                "process": process,
+                "configs": manager.grouped_configs["host-a"],
+                "status": "running",
+                "retry_count": 0,
+                "current_hostname_index": 0,
+                "last_health_check": 0.0,
+                "connected_since": 0.0,
+                "next_retry_at": 0.0,
+            }
+            calls_before = time_calls["n"]
+            manager._monitor_tick()
+            calls_after = time_calls["n"]
+
+        info = manager.managed_tunnels["host-a"]
+        self.assertEqual(info["status"], "reconnecting")
+        # 如果实现仍然用"进入该 host 时读到的 now"（即本次 tick 里第一次
+        # fake_time() 调用的返回值）来算 next_retry_at，会比"探测结束后
+        # 重新读取的时间"更早；这里断言 next_retry_at 至少不早于探测结束后
+        # （即本次 tick 内最后一次 time.time() 调用）的时间戳，证明确实用了
+        # 新鲜的时间戳而不是探测前的旧值。
+        last_reading = 1000.0 + calls_after
+        first_reading_this_tick = 1000.0 + calls_before + 1
+        delay = manager.calculate_backoff_delay(0)
+        self.assertGreaterEqual(info["next_retry_at"], last_reading + delay)
+        self.assertGreater(
+            info["next_retry_at"], first_reading_this_tick + delay,
+            "next_retry_at 不应仍然基于探测开始前的旧时间戳计算",
+        )
 
 
 class RetryCountResetTimingTests(unittest.TestCase):

@@ -51,17 +51,29 @@ There is no linter configured in this repo.
 - `build_ssh_command` — merges global `ssh_options` with per-host overrides (host
   config wins), always forces `ControlMaster=no` (the script, not ssh, owns process
   lifecycle), and rotates through `hosts_config[...]['hostname']` (a list) via
-  `hostname_index % len(hostnames)` for failover.
+  `hostname_index % len(hostnames)` for failover. Takes a `redact: bool = False`
+  param: when `True`, `-o` option values and the `-i` identity-file path are replaced
+  with `'***'` **at construction time** (not by post-hoc scanning of the finished
+  argv list). This matters — an earlier implementation redacted by scanning the built
+  command for `-i`/`-o` tokens and masking whatever followed, which could be fooled
+  into masking the wrong token (or leaking a real secret) if an unrelated field like
+  `port` happened to contain the literal string `-o`/`-i`. Building the redacted and
+  unredacted commands from the same code path with full knowledge of which value is
+  which avoids that class of bug entirely; see `tests/test_ssh_command_and_health_probe.py`.
 - `start_tunnel` — spawns the merged SSH command with `stdout=stderr=DEVNULL`.
   **Never change this to `PIPE`** unless you also consume it continuously — an
   unread pipe fills up (~64KB) and the child process blocks, which looks like a
   "tunnel is alive but dead" hang to the health checker. This exact regression is
-  guarded by `tests/test_start_tunnel.py`.
-- `check_port_health` — always probes `127.0.0.1` (never the actual bind host), uses
-  `rpartition(':')` to split off the port (last colon wins, so IPv4 `host:port` and
-  bracket-less IPv6 with an explicit port both parse correctly; a bare host with no
-  port is not a supported `local_bind`/`remote_bind` format), and uses a short (1s)
-  socket timeout since loopback connections normally respond near-instantly.
+  guarded by `tests/test_start_tunnel.py`. Logs the `redact=True` command at INFO and
+  the full unredacted command at DEBUG.
+- `check_port_health` — probes the **actual configured bind host** when it's a
+  specific address (honors what's in `local_bind`/`remote_bind`), and only falls back
+  to a loopback address (`127.0.0.1`, or `::1` for an IPv6 wildcard) when the bind
+  host is a wildcard (`0.0.0.0`/`::`) or omitted (bare port). Uses `rpartition(':')`
+  to split off the port (last colon wins, so IPv4 `host:port` and bracket-less IPv6
+  with an explicit port both parse correctly; a bare host with no port is not a
+  supported `local_bind`/`remote_bind` format), and uses a short (1s) socket timeout
+  since loopback/local connections normally respond near-instantly.
 - `_probe_tunnel_health(host_key, configs)` — shared helper that probes all
   **non-`remote`** tunnel `local_bind`s for a host and **returns on the first
   failure** (doesn't keep probing the rest), bounding the worst-case blocking time
@@ -85,10 +97,18 @@ There is no linter configured in this repo.
   `hostname_index` increments on every retry to fail over to the next IP in
   `hostname`. The init loop also checks `self.running` between hosts so a shutdown
   signal received during the (serial, ~1.5s-per-host) startup phase stops starting
-  more hosts immediately rather than waiting for all of them to finish. If anything
-  in `run()` (init or `_monitor_tick()`) raises an unexpected exception, it's caught
-  once at the top level: logs it, calls `_terminate_all_tunnels()` + `_release_lock()`
-  (so no orphaned SSH processes or a stale lock survive a crash), then re-raises.
+  more hosts immediately rather than waiting for all of them to finish. **Timestamp
+  freshness matters here**: the init loop reads `time.time()` freshly for *each* host
+  right after that host finishes starting (not once before the whole loop) — with
+  many hosts started serially, a single shared timestamp would understate
+  `connected_since` for later hosts and make `retry_reset_after_seconds` fire early.
+  Similarly, in `_monitor_tick`, `next_retry_at` on newly-detected failure is computed
+  from a freshly re-read `time.time()` (not the `now` captured at the top of that
+  host's iteration), since an intervening health probe or process-terminate/wait can
+  take up to ~1-3s. If anything in `run()` (init or `_monitor_tick()`) raises an
+  unexpected exception, it's caught once at the top level: logs it, calls
+  `_terminate_all_tunnels()` + `_release_lock()` (so no orphaned SSH processes or a
+  stale lock survive a crash), then re-raises.
 - Signal handling: `_setup_signal_handlers` only flips `self.running = False`; all
   cleanup (`_terminate_all_tunnels()`, releasing the lock, `sys.exit(0)`) happens
   once in `shutdown()`, called from `run()` after the main loop exits — not from
